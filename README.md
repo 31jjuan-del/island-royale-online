@@ -1,4 +1,4 @@
-# Island Royale Online
+# Island Royale Online — Multiplayer Stability Update 0.2.0
 
 Servidor Express/Socket.IO y cliente Three.js integrado de Island Royale
 Online. El cliente original, `Island_Royale_Animaciones_Pro.html`, se sirve junto
@@ -54,25 +54,31 @@ Requests accept an acknowledgement callback returning `{ ok: true, ... }` or
 | Client event | Payload summary |
 | --- | --- |
 | `room:create` | `{ name?, isPrivate?, maxPlayers?, playerName }` |
-| `room:find` | `{}`; returns a joinable public room or `null` |
-| `room:join` | `{ roomId?, inviteCode?, playerName, reconnectToken? }` |
-| `room:start` / `room:finish` | Host-only lifecycle actions |
-| `player:move` | `{ position, rotation, movement?, sequence }` |
+| `room:find` | `{}`; returns a non-finished public room or `null` |
+| `room:join` | `{ roomId?, inviteCode?, playerName, reconnectToken? }`; can join in-progress rooms |
+| `room:start` / `room:finish` | Host-only lifecycle actions; start requires two connected players |
+| `player:spawn` | Server registers the aircraft corridor spawn before movement |
+| `player:move` | `{ position, rotation, movement?, sequence }` after server spawn |
 | `player:action` | `{ actionId, action, payload? }` (allowlisted action names) |
-| `combat:fire` | `{ actionId, weaponId, targetPlayerId }` |
+| `combat:fire` | `{ actionId, weaponId, targetPlayerId, origin, direction }` |
 
 Movement and actions broadcast as `player:updated` and `player:action`.
-Lifecycle and combat events include `room:state`, `game:started`,
-`game:finished`, `combat:hit`, and `player:eliminated`. Repeated action IDs are
-not applied twice. Socket.IO player IDs and reconnect tokens are server-issued;
-the token is a bearer secret and must not be shared.
+Lifecycle and combat events include `room:state`, `game:starting`,
+`game:started`, `game:start_cancelled`, `game:finished`, `player:spawned`,
+`combat:hit`, and `player:eliminated`. Repeated action IDs are not applied
+twice. Socket.IO player IDs and reconnect tokens are server-issued; the token
+is a bearer secret and must not be shared.
 
 ## Browser multiplayer integration
 
 The main HTML loads `three.min.js` and `/socket.io/socket.io.js` from this
-server. Pressing JUGAR joins a public room or creates one, starts the match,
-and synchronizes human player transforms at 20 Hz. Remote players use the
-original character factory and animation system.
+server. JUGAR joins or creates a room; the host explicitly starts it after at
+least two players join. The server announces `waiting`, `starting`,
+`in_progress`, and `finished` states. Players register the flight spawn with
+`player:spawn`, then send movement at 20 Hz. Reconnect credentials are held in
+`sessionStorage` for the lifetime of the browser tab and the main client
+reclaims its existing player record instead of creating a duplicate.
+JUGAR SOLO retains the original local bot match.
 
 `client/islandRoyaleMultiplayer.js` remains available as a standalone adapter:
 
@@ -113,13 +119,12 @@ PLAYER_START_SHIELD=0
 WEAPON_RULES_JSON={"example-weapon":{"damage":25,"range":500,"cooldownMs":250}}
 ```
 
-Weapon rules must be filled with the **original game's** weapon IDs, damage,
-range, and cooldown before enabling combat in a production build. With no
-configured weapon rule, fire requests are rejected. The server applies damage,
-shield absorption, elimination, and last-player-standing termination, checking
-that the target is another connected player in the same room and within the
-configured range. It cannot verify line of sight, projectile travel, hitboxes,
-or other original-game-specific rules without that game's simulation.
+Weapon rules use the original client IDs (`RIFLE`, `PISTOLA`) as defaults and
+can be overridden. The server applies damage, shield absorption, elimination,
+and last-player-standing termination. It checks shooter/target status,
+cooldown, range, an aim cone, and that the supplied shot origin is close to the
+last server-known player position. It cannot authoritatively verify line of
+sight, projectile travel, hitboxes, or collision with the randomized world.
 
 Movement validates finite bounded coordinates, monotonic sequences, and a
 configurable generic speed bound. Tune `maxMovementSpeed` in the server
@@ -130,17 +135,27 @@ scaffolding, not claims about the original game.
 
 See [.env.example](./.env.example). `CLIENT_ORIGIN` should be set to the
 deployed game's exact origin; `*` is only a development default. Rooms and
-player state are currently in-memory and are lost on restart; use a shared
-store/adapter before running multiple Render instances. The included
-[render.yaml](./render.yaml) builds with `npm install && npm run build`, starts
+player state are currently in-memory and are lost on restart. The included
+Render service is configured as a single web instance; do not scale it to
+multiple instances until a shared Socket.IO adapter and authoritative room
+store are configured. Redis was evaluated but is not wired in: no Redis
+endpoint/credentials are configured, and adding a client package alone would
+not make the current in-memory room map shared. The included
+[render.yaml](./render.yaml) builds with
+`npm ci && npm run build`, starts
 with `npm start`, and uses `/api/health` for health checks.
 
 ## Current limits
 
 - Room state is in-memory and is lost on server restart; cross-instance
   matchmaking requires a shared store before horizontal scaling.
-- Bots and loot remain client-side game simulation. Human combat and room
-  state are server-authoritative.
-- Server fire validation includes room membership, range, cooldown, aim cone,
-  and target/attacker state, while map-level line-of-sight remains a renderer
-  responsibility until the server receives the collision model.
+- Bots, loot/chests, inventory, storm damage, aircraft path, and parachute
+  remain client-side game simulation. They are not synchronized between human
+  clients; local damage from bots/storm is disabled in multiplayer to avoid
+  diverging from server health.
+- Static world geometry is randomized separately on each client, so the server
+  has no trusted shared collision map for line-of-sight validation. Local
+  scenery raycasts are not authoritative and do not guarantee identical hits.
+- Session storage is tab-scoped and JavaScript-readable, not an HttpOnly secret
+  store. Reconnection is supported within the grace window; long-term account
+  authentication is not implemented.

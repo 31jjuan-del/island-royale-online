@@ -10,7 +10,7 @@ export type Rotation3 = {
   z: number;
 };
 
-export type RoomStatus = "lobby" | "playing" | "finished";
+export type RoomStatus = "waiting" | "starting" | "in_progress" | "finished";
 
 export type WeaponRule = {
   damage: number;
@@ -28,6 +28,7 @@ export type PlayerSnapshot = {
   health: number;
   shield: number;
   eliminated: boolean;
+  spawned: boolean;
   lastSequence: number;
 };
 
@@ -36,6 +37,7 @@ export type RoomSnapshot = {
   name: string;
   isPrivate: boolean;
   status: RoomStatus;
+  hostPlayerId: string;
   maxPlayers: number;
   players: PlayerSnapshot[];
   createdAt: string;

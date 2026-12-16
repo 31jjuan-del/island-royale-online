@@ -110,8 +110,8 @@ export class IslandRoyaleMultiplayer {
     return this.#emit("player:action", { actionId, action, payload });
   }
 
-  fire(weaponId, targetPlayerId, actionId = crypto.randomUUID()) {
-    return this.#emit("combat:fire", { actionId, weaponId, targetPlayerId });
+  fire(weaponId, targetPlayerId, { origin, direction }, actionId = crypto.randomUUID()) {
+    return this.#emit("combat:fire", { actionId, weaponId, targetPlayerId, origin, direction });
   }
 
   disconnect() {
@@ -143,18 +143,33 @@ export class IslandRoyaleMultiplayer {
       playerId: result.playerId,
       reconnectToken: result.reconnectToken
     };
-    if (this.persistReconnectToken && typeof localStorage !== "undefined") {
-      localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(this.credentials));
+    if (this.persistReconnectToken && typeof sessionStorage !== "undefined") {
+      try {
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(this.credentials));
+      } catch {
+        this.onEvent("server:error", {
+          code: "SESSION_STORAGE_UNAVAILABLE",
+          message: "Reconnect credentials could not be saved in this browser session"
+        });
+      }
     }
   }
 
   #readCredentials() {
     if (this.credentials) return this.credentials;
-    if (typeof localStorage === "undefined") return undefined;
+    if (typeof sessionStorage === "undefined") return undefined;
     try {
-      return JSON.parse(localStorage.getItem(TOKEN_STORAGE_KEY) ?? "null") ?? undefined;
+      const credentials = JSON.parse(sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "null");
+      if (typeof credentials?.roomId === "string" &&
+        typeof credentials?.playerId === "string" &&
+        typeof credentials?.reconnectToken === "string") return credentials;
+      return undefined;
     } catch (error) {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      try {
+        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      } catch {
+        // Storage can be disabled by browser privacy settings.
+      }
       return undefined;
     }
   }

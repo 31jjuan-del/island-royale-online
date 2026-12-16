@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { resolve } from "node:path";
 import express, { type ErrorRequestHandler } from "express";
 import cors from "cors";
 import { createServer, type Server as HttpServer } from "node:http";
@@ -17,6 +18,7 @@ type Player = PlayerSnapshot & {
   reconnectToken: string;
   disconnectedAt?: number;
   lastMovementAt?: number;
+  spawned: boolean;
   recentActions: Set<string>;
   lastShotAt: Map<string, number>;
 };
@@ -31,6 +33,7 @@ type Room = {
   hostPlayerId: string;
   players: Map<string, Player>;
   createdAt: string;
+  startTimer?: NodeJS.Timeout;
 };
 
 export type GameServerOptions = {
@@ -42,6 +45,9 @@ export type GameServerOptions = {
   weaponRules?: Record<string, WeaponRule>;
   maxCoordinate?: number;
   maxMovementSpeed?: number;
+  maxTurnRate?: number;
+  startingCountdownMs?: number;
+  minPlayersToStart?: number;
   now?: () => number;
 };
 
@@ -96,8 +102,8 @@ function safeEqual(left: string, right: string): boolean {
 }
 
 function publicPlayer(player: Player): PlayerSnapshot {
-  const { id, name, connected, position, rotation, movement, health, shield, eliminated, lastSequence } = player;
-  return { id, name, connected, position, rotation, movement, health, shield, eliminated, lastSequence };
+  const { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, lastSequence } = player;
+  return { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, lastSequence };
 }
 
 function snapshot(room: Room): RoomSnapshot {
@@ -106,6 +112,7 @@ function snapshot(room: Room): RoomSnapshot {
     name: room.name,
     isPrivate: room.isPrivate,
     status: room.status,
+    hostPlayerId: room.hostPlayerId,
     maxPlayers: room.maxPlayers,
     players: [...room.players.values()].map(publicPlayer),
     createdAt: room.createdAt
@@ -119,6 +126,9 @@ export function createGameServer(options: GameServerOptions = {}) {
   const initialShield = options.initialShield ?? 0;
   const maxCoordinate = options.maxCoordinate ?? 10_000;
   const maxMovementSpeed = options.maxMovementSpeed ?? 100;
+  const maxTurnRate = options.maxTurnRate ?? 40;
+  const startingCountdownMs = options.startingCountdownMs ?? 2_000;
+  const minPlayersToStart = options.minPlayersToStart ?? 2;
   const now = options.now ?? Date.now;
   const weaponRules = options.weaponRules ?? {};
   const app = express();
@@ -130,14 +140,18 @@ export function createGameServer(options: GameServerOptions = {}) {
   const rooms = new Map<string, Room>();
   const disconnectTimers = new Map<string, NodeJS.Timeout>();
   const appOrigin = options.allowedOrigin ?? "*";
+  const projectRoot = process.cwd();
 
   app.disable("x-powered-by");
   app.use(cors({ origin: appOrigin === "*" ? true : appOrigin }));
   app.use(express.json({ limit: "32kb" }));
-  app.use(express.static(process.cwd(), {
-    index: "Island_Royale_Animaciones_Pro.html",
-    extensions: ["html"]
-  }));
+  app.get(["/", "/Island_Royale_Animaciones_Pro.html"], (_request, response) => {
+    response.sendFile(resolve(projectRoot, "Island_Royale_Animaciones_Pro.html"));
+  });
+  app.get("/three.min.js", (_request, response) => {
+    response.sendFile(resolve(projectRoot, "three.min.js"));
+  });
+  app.use("/client", express.static(resolve(projectRoot, "client"), { dotfiles: "deny", index: false }));
 
   function makeInviteCode(): string {
     let code = "";
@@ -162,7 +176,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       name: roomName,
       inviteCode: makeInviteCode(),
       isPrivate: input.isPrivate === true,
-      status: "lobby",
+      status: "waiting",
       maxPlayers: requestedMax,
       hostPlayerId: "",
       players: new Map(),
@@ -231,6 +245,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       health: initialHealth,
       shield: initialShield,
       eliminated: false,
+      spawned: false,
       lastSequence: -1,
       recentActions: new Set(),
       lastShotAt: new Map()
@@ -260,23 +275,29 @@ export function createGameServer(options: GameServerOptions = {}) {
     const playerName = validName(input.playerName, "Player");
     const reconnecting = typeof input.reconnectToken === "string"
       ? [...room.players.values()].find((player) =>
-        !player.connected && safeEqual(player.reconnectToken, input.reconnectToken as string))
+        safeEqual(player.reconnectToken, input.reconnectToken as string))
       : undefined;
 
     if (reconnecting) {
       const timer = disconnectTimers.get(reconnecting.id);
       if (timer) clearTimeout(timer);
       disconnectTimers.delete(reconnecting.id);
+      if (reconnecting.socketId !== socket.id) {
+        const previousSocket = io.sockets.sockets.get(reconnecting.socketId);
+        if (previousSocket) previousSocket.disconnect(true);
+      }
       reconnecting.connected = true;
       reconnecting.socketId = socket.id;
       reconnecting.disconnectedAt = undefined;
       reconnecting.name = playerName;
       socket.join(`room:${room.id}`);
       io.to(`room:${room.id}`).emit("player:reconnected", publicPlayer(reconnecting));
+      emitRoomState(room);
       return { room, player: reconnecting, reconnected: true };
     }
 
-    if (room.status !== "lobby") throw new Error("Game has already started");
+    if (findPlayer(socket.id)) throw new Error("This socket already belongs to a room");
+    if (room.status === "finished") throw new Error("Game has finished");
     if (room.players.size >= room.maxPlayers) throw new Error("Room is full");
     const player = addPlayer(room, socket, playerName);
     io.to(`room:${room.id}`).emit("player:joined", publicPlayer(player));
@@ -295,7 +316,7 @@ export function createGameServer(options: GameServerOptions = {}) {
     const requestedLimit = Number(request.query.limit ?? 50);
     const limit = Number.isSafeInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50;
     const listed = [...rooms.values()]
-      .filter((room) => !room.isPrivate && room.status === "lobby" &&
+      .filter((room) => !room.isPrivate && room.status !== "finished" &&
         [...room.players.values()].filter((player) => player.connected).length < room.maxPlayers)
       .slice(0, limit)
       .map(publicRoom);
@@ -325,7 +346,7 @@ export function createGameServer(options: GameServerOptions = {}) {
     try {
       const room = getRoom(request.params.roomId);
       if (room.isPrivate) return response.status(403).json({ error: "Private rooms require a socket invite" });
-      if (room.status !== "lobby" || room.players.size >= room.maxPlayers) {
+      if (room.status === "finished" || room.players.size >= room.maxPlayers) {
         return response.status(409).json({ error: "Room is not joinable" });
       }
       response.json({ roomId: room.id, joinVia: "Socket.IO room:join" });
@@ -373,6 +394,7 @@ export function createGameServer(options: GameServerOptions = {}) {
   io.on("connection", (socket) => {
     register(socket, "room:create", (raw) => {
       if (!isRecord(raw)) throw new Error("Request body must be an object");
+      if (findPlayer(socket.id)) throw new Error("This socket already belongs to a room");
       const room = makeRoom(raw);
       const player = addPlayer(room, socket, validName(raw.playerName, "Host"));
       const response = {
@@ -388,7 +410,7 @@ export function createGameServer(options: GameServerOptions = {}) {
 
     register(socket, "room:find", () => {
       const room = [...rooms.values()].find((candidate) => !candidate.isPrivate &&
-        candidate.status === "lobby" && candidate.players.size < candidate.maxPlayers);
+        candidate.status !== "finished" && candidate.players.size < candidate.maxPlayers);
       return room ? { room: publicRoom(room) } : { room: null };
     });
 
@@ -406,14 +428,60 @@ export function createGameServer(options: GameServerOptions = {}) {
       return response;
     });
 
+    register(socket, "player:spawn", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before spawning");
+      if (joined.room.status !== "starting" && joined.room.status !== "in_progress") {
+        throw new Error("Spawning is only accepted after the game starts");
+      }
+      if (joined.player.eliminated) throw new Error("Eliminated players cannot spawn");
+      if (joined.player.spawned) return { spawned: true, duplicate: true, player: publicPlayer(joined.player) };
+      if (!isRecord(raw) || !validVector(raw.position, 250) || !validRotation(raw.rotation) ||
+        raw.position.y < 80 || raw.position.y > 160 ||
+        Math.hypot(raw.position.x, raw.position.z) > 230) {
+        throw new Error("Spawn position must be within the configured aircraft corridor");
+      }
+      joined.player.position = { ...raw.position };
+      joined.player.rotation = { ...raw.rotation };
+      joined.player.movement = {};
+      joined.player.spawned = true;
+      joined.player.lastSequence = -1;
+      joined.player.lastMovementAt = now();
+      io.to(`room:${joined.room.id}`).emit("player:spawned", publicPlayer(joined.player));
+      emitRoomState(joined.room);
+      return { spawned: true, player: publicPlayer(joined.player) };
+    });
+
     register(socket, "room:start", (raw) => {
       const joined = findPlayer(socket.id);
       if (!joined) throw new Error("Join a room before starting a game");
       if (joined.room.hostPlayerId !== joined.player.id) throw new Error("Only the host can start the game");
-      if (joined.room.status !== "lobby") throw new Error("Game is not in the lobby");
-      joined.room.status = "playing";
-      io.to(`room:${joined.room.id}`).emit("game:started", snapshot(joined.room));
-      return { status: joined.room.status };
+      if (joined.room.status !== "waiting") throw new Error("Game is not waiting to start");
+      const activePlayers = [...joined.room.players.values()].filter((player) => player.connected && !player.eliminated).length;
+      if (activePlayers < minPlayersToStart) throw new Error(`At least ${minPlayersToStart} connected players are required`);
+      joined.room.status = "starting";
+      io.to(`room:${joined.room.id}`).emit("room:state", snapshot(joined.room));
+      io.to(`room:${joined.room.id}`).emit("game:starting", {
+        roomId: joined.room.id,
+        startsAt: now() + startingCountdownMs
+      });
+      joined.room.startTimer = setTimeout(() => {
+        if (joined.room.status !== "starting") return;
+        const remaining = [...joined.room.players.values()].filter((player) => player.connected && !player.eliminated).length;
+        if (remaining < minPlayersToStart) {
+          joined.room.status = "waiting";
+          joined.room.startTimer = undefined;
+          io.to(`room:${joined.room.id}`).emit("game:start_cancelled", { roomId: joined.room.id });
+          emitRoomState(joined.room);
+          return;
+        }
+        joined.room.status = "in_progress";
+        joined.room.startTimer = undefined;
+        io.to(`room:${joined.room.id}`).emit("game:started", snapshot(joined.room));
+        emitRoomState(joined.room);
+      }, startingCountdownMs);
+      joined.room.startTimer.unref();
+      return { status: joined.room.status, startsAt: now() + startingCountdownMs };
     });
 
     register(socket, "room:finish", (raw) => {
@@ -437,10 +505,22 @@ export function createGameServer(options: GameServerOptions = {}) {
       if (typeof raw.sequence === "number" && raw.sequence <= joined.player.lastSequence) {
         return { ignored: true, reason: "stale_sequence" };
       }
-      if (joined.room.status !== "playing") throw new Error("Movement is only accepted during a game");
+      if (joined.room.status !== "starting" && joined.room.status !== "in_progress") {
+        throw new Error("Movement is only accepted while the game is starting or in progress");
+      }
+      if (joined.player.eliminated) throw new Error("Eliminated players cannot move");
+      if (!joined.player.spawned) throw new Error("Player must complete the server-authorized spawn first");
       const elapsedSeconds = joined.player.lastMovementAt === undefined
         ? 1
         : Math.max(0.05, Math.min(1, (now() - joined.player.lastMovementAt) / 1000));
+      const yawDelta = Math.atan2(
+        Math.sin(raw.rotation.y - joined.player.rotation.y),
+        Math.cos(raw.rotation.y - joined.player.rotation.y)
+      );
+      const pitchDelta = raw.rotation.x - joined.player.rotation.x;
+      if (Math.hypot(yawDelta, pitchDelta) > maxTurnRate * elapsedSeconds + 0.15) {
+        throw new Error("Rotation exceeds the configured turn-rate limit");
+      }
       const dx = raw.position.x - joined.player.position.x;
       const dy = raw.position.y - joined.player.position.y;
       const dz = raw.position.z - joined.player.position.z;
@@ -470,7 +550,8 @@ export function createGameServer(options: GameServerOptions = {}) {
     register(socket, "player:action", (raw) => {
       const joined = findPlayer(socket.id);
       if (!joined) throw new Error("Join a room before sending actions");
-      if (joined.room.status !== "playing") throw new Error("Actions are only accepted during a game");
+      if (joined.room.status !== "in_progress") throw new Error("Actions are only accepted during a game");
+      if (joined.player.eliminated || !joined.player.spawned) throw new Error("Player cannot act in the current state");
       if (!isRecord(raw) || typeof raw.actionId !== "string" || raw.actionId.length < 1 ||
         raw.actionId.length > 128 || typeof raw.action !== "string" ||
         !allowedActions.has(raw.action) || (raw.payload !== undefined &&
@@ -492,7 +573,8 @@ export function createGameServer(options: GameServerOptions = {}) {
     register(socket, "combat:fire", (raw) => {
       const joined = findPlayer(socket.id);
       if (!joined) throw new Error("Join a room before firing");
-      if (joined.room.status !== "playing") throw new Error("Combat is only accepted during a game");
+      if (joined.room.status !== "in_progress") throw new Error("Combat is only accepted during a game");
+      if (joined.player.eliminated || !joined.player.spawned) throw new Error("Eliminated or unspawned players cannot fire");
       if (!isRecord(raw) || typeof raw.actionId !== "string" || raw.actionId.length < 1 ||
         raw.actionId.length > 128 || typeof raw.weaponId !== "string" ||
         typeof raw.targetPlayerId !== "string") {
@@ -513,19 +595,29 @@ export function createGameServer(options: GameServerOptions = {}) {
         target.position.z - joined.player.position.z
       );
       if (distance > rule.range) throw new Error("Target is outside weapon range");
-      if (raw.origin !== undefined || raw.direction !== undefined) {
-        if (!validVector(raw.origin, maxCoordinate) || !validVector(raw.direction, 1)) {
-          throw new Error("Fire action origin/direction is invalid");
-        }
+      if (!validVector(raw.origin, maxCoordinate) || !validVector(raw.direction, 1)) {
+        throw new Error("Fire action origin/direction is invalid");
+      }
+      {
+        if (Math.hypot(raw.origin.x - joined.player.position.x, raw.origin.y - joined.player.position.y,
+          raw.origin.z - joined.player.position.z) > 8) throw new Error("Fire origin is too far from the server player position");
         const dx = target.position.x - raw.origin.x;
-        const dy = target.position.y - raw.origin.y;
+        const dy = target.position.y + 1.2 - raw.origin.y;
         const dz = target.position.z - raw.origin.z;
         const targetDistance = Math.hypot(dx, dy, dz);
-        if (targetDistance > rule.range) throw new Error("Target is outside weapon range");
+        if (targetDistance <= 0 || targetDistance > rule.range) throw new Error("Target is outside weapon range");
         const directionLength = Math.hypot(raw.direction.x, raw.direction.y, raw.direction.z);
         if (directionLength < 0.999 || directionLength > 1.001) {
           throw new Error("Fire direction must be normalized");
         }
+        const expectedDirection = {
+          x: -Math.sin(joined.player.rotation.y) * Math.cos(joined.player.rotation.x),
+          y: Math.sin(joined.player.rotation.x),
+          z: -Math.cos(joined.player.rotation.y) * Math.cos(joined.player.rotation.x)
+        };
+        const facingDot = raw.direction.x * expectedDirection.x +
+          raw.direction.y * expectedDirection.y + raw.direction.z * expectedDirection.z;
+        if (facingDot < 0.75) throw new Error("Fire direction does not match the server-known player orientation");
         const dot = (dx * raw.direction.x + dy * raw.direction.y + dz * raw.direction.z) / targetDistance;
         if (dot < 0.985) throw new Error("Target is outside the aim cone");
       }
@@ -556,6 +648,7 @@ export function createGameServer(options: GameServerOptions = {}) {
         });
         const alive = [...joined.room.players.values()].filter((player) => !player.eliminated);
         if (alive.length <= 1) finishRoom(joined.room, "last_player_standing", alive[0]?.id);
+        emitRoomState(joined.room);
       }
       return { result };
     });
@@ -575,7 +668,13 @@ export function createGameServer(options: GameServerOptions = {}) {
           joined.room.hostPlayerId = [...joined.room.players.values()].find((player) => player.connected)?.id ?? "";
         }
         if (joined.room.players.size === 0) rooms.delete(joined.room.id);
-        else emitRoomState(joined.room);
+        else {
+          if (joined.room.status === "in_progress") {
+            const remaining = [...joined.room.players.values()].filter((player) => player.connected && !player.eliminated);
+            if (remaining.length <= 1) finishRoom(joined.room, "last_player_standing", remaining[0]?.id);
+          }
+          emitRoomState(joined.room);
+        }
       }, reconnectGraceMs);
       timer.unref();
       disconnectTimers.set(joined.player.id, timer);
@@ -592,12 +691,15 @@ export function createGameServer(options: GameServerOptions = {}) {
 
   function finishRoom(room: Room, reason: string, winnerId?: string): void {
     if (room.status === "finished") return;
+    if (room.startTimer) clearTimeout(room.startTimer);
+    room.startTimer = undefined;
     room.status = "finished";
     io.to(`room:${room.id}`).emit("game:finished", { roomId: room.id, reason, winnerId: winnerId ?? null });
   }
 
   return { app, httpServer, io, rooms, close: async () => {
     for (const timer of disconnectTimers.values()) clearTimeout(timer);
+    for (const room of rooms.values()) if (room.startTimer) clearTimeout(room.startTimer);
     await new Promise<void>((resolve, reject) => {
       io.close((error) => error ? reject(error) : resolve());
     });
