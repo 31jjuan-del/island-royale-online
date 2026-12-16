@@ -107,6 +107,7 @@ export type RoomSnapshot = {
   status: RoomStatus;
   hostPlayerId: string;
   maxPlayers: number;
+  minPlayersToStart: number;
   players: PlayerSnapshot[];
   createdAt: string;
   worldSeed: number;

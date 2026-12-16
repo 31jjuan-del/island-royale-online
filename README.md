@@ -56,7 +56,7 @@ Requests accept an acknowledgement callback returning `{ ok: true, ... }` or
 | --- | --- |
 | `room:create` | `{ name?, isPrivate?, maxPlayers?, playerName }` |
 | `room:find` | `{}`; returns a non-finished public room or `null` |
-| `room:join` | `{ roomId?, inviteCode?, playerName, reconnectToken? }`; can join in-progress rooms |
+| `room:join` | `{ roomId?, inviteCode?, playerName, reconnectToken? }`; returns the room's real `inviteCode` and can join in-progress rooms |
 | `room:start` / `room:finish` | Host-only lifecycle actions; start requires two connected players |
 | `player:spawn` | Server registers the aircraft corridor spawn before movement |
 | `player:move` | `{ position, rotation, movement?, sequence }` after server spawn |
@@ -70,7 +70,8 @@ Movement and actions broadcast as `player:updated` and `player:action`.
 Lifecycle and combat events include `room:state`, `game:starting`,
 `game:started`, `game:start_cancelled`, `game:finished`, `player:spawned`,
 `player:air-state`, `storm:state`, `player:health`, `combat:hit`, and
-`player:eliminated`. Room snapshots include `worldSeed`, `aircraftRoute`,
+`player:eliminated`. Room snapshots include `minPlayersToStart`,
+`worldSeed`, `aircraftRoute`,
 `startedAt`, storm, 14 bots, chests, remaining loot, and player inventories.
 Bots update through `bots:state`; loot/inventory changes use `loot:state`,
 `loot:opened`, and `inventory:state`. Repeated combat action IDs are not
@@ -80,8 +81,11 @@ the token is a bearer secret and must not be shared.
 ## Browser multiplayer integration
 
 The main HTML loads `three.min.js` and `/socket.io/socket.io.js` from this
-server. JUGAR joins or creates a room; the host explicitly starts it after at
-least two players join. The server announces `waiting`, `starting`,
+server. MULTIJUGADOR opens the lobby, where players can create a private room,
+quick-match into a public room, or join with its invite code. The lobby shows
+the server-returned invite code, copy/share actions, connection state, live
+player roster and connected-player count. The host can start once the server's
+`minPlayersToStart` threshold is met. The server announces `waiting`, `starting`,
 `in_progress`, and `finished` states. The page reloads once with the room's
 seed so the original map generator creates matching terrain, buildings, trees,
 rocks, and initial bot/loot placements. Aircraft route and start timestamp are

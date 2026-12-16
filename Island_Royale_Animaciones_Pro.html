@@ -77,6 +77,35 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b1220;font:700 14px 
   #fs{min-width:38px;width:42px;padding:0;font-size:0}
   #fs::after{content:'⛶';font-size:20px}
 }
+#lobby{position:fixed;z-index:140;inset:0;display:none;align-items:center;justify-content:center;padding:16px;background:#07101dec;overflow:auto;touch-action:pan-y}
+#lobbyCard{width:min(520px,100%);max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid #ffffff3d;border-radius:16px;background:linear-gradient(145deg,#17263b,#0d1625);box-shadow:0 18px 60px #000b;text-align:center}
+#lobbyCard h2{margin:0 0 14px;color:var(--a);font-size:clamp(26px,7vw,38px);font-style:italic}
+#lobbyConnection{margin:0 auto 10px;padding:8px 12px;border-radius:999px;background:#ffffff12;font-size:13px}
+#lobbyConnection[data-state=connected]{color:#8cffb0}
+#lobbyConnection[data-state=connecting]{color:#ffe08a}
+#lobbyConnection[data-state=disconnected],#lobbyConnection[data-state=error]{color:#ff9797}
+#lobbyMessage{min-height:20px;margin:6px 0 12px;color:#ffb1a8;font-size:13px;line-height:1.4}
+#lobbyActions,#lobbyRoom{display:flex;flex-direction:column;align-items:stretch;gap:12px}
+#lobby button{min-height:44px;padding:10px 16px;border:0;border-radius:8px;background:var(--a);color:#382300;font:800 14px system-ui;touch-action:manipulation}
+#lobby button.secondary{background:#ffffff18;color:#fff;box-shadow:none}
+#lobby button:disabled{opacity:.45}
+#lobby form{display:flex;flex-direction:column;gap:7px;text-align:left}
+#lobby form label{font-size:13px;color:#d4deed}
+#lobby form div,#lobbyCodeActions{display:flex;gap:8px}
+#lobby input{min-width:0;flex:1;padding:11px 12px;border:1px solid #ffffff55;border-radius:8px;background:#07101d;color:#fff;font:700 16px system-ui;text-transform:uppercase;user-select:text;-webkit-user-select:text}
+#lobbyCodeBox{padding:14px;border:1px solid #ffd24a66;border-radius:12px;background:#ffd24a0d}
+#lobbyCodeLabel{margin:0 0 5px;color:#d4deed;font-size:12px}
+#lobbyCode{display:block;color:var(--a);font:900 32px ui-monospace,monospace;letter-spacing:5px}
+#lobbyCodeActions button{flex:1}
+#lobbyGameStatus{margin:0;color:#e3eaf5}
+#lobbyCount{font-size:13px;color:#d4deed;text-align:left}
+#lobbyPlayers{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none;text-align:left}
+#lobbyPlayers li{display:flex;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:8px;background:#ffffff0d;font-size:13px}
+#lobbyPlayers .player-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#lobbyPlayers .player-state{flex:none;color:#9be6ad}
+#lobbyPlayers .player-state.disconnected{color:#ffd27a}
+#lobbyHostHint{margin:0;color:#c4cede;font-size:12px;line-height:1.4}
+@media(max-width:480px){#lobby{padding:10px}#lobbyCard{padding:16px}#lobbyCode{font-size:27px}}
 
 </style></head><body>
 <button id="fs" type="button" aria-label="Pantalla completa">⛶ PANTALLA</button><canvas id="c"></canvas><div id="vg" class="h"></div><div id="fl" class="h"></div>
@@ -85,7 +114,36 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b1220;font:700 14px 
 <div id="bars" class="h"><div class="bar" id="sh"><i></i></div><div class="bar" id="hp"><i></i></div><div id="am"></div></div>
 <div id="jb" class="h"><div id="jk"></div></div>
 <div class="b" id="fire">FUEGO</div><button id="lootAct" type="button">ABRIR / RECOGER</button><div id="bag">BOTIQUÍN ×0 · ESCUDO ×0</div><div id="consumables"><button id="useMedBtn">USAR BOTIQUÍN</button><button id="useShieldBtn">USAR ESCUDO</button></div><div class="b" id="jump">SALTO</div><div class="b" id="rel">R</div><div class="b" id="sw">⇄</div><div class="b pz" id="pz">❚❚</div>
-<div id="ov"><h1>ISLAND ROYALE</h1><p>Sobrevive a 14 bots y a la tormenta. Cada baja te da +25 de escudo.<br>PC: WASD · ratón · clic dispara · Espacio salta · Shift corre · E loot · 3/4 consumibles.<br>Móvil: joystick izquierdo, desliza a la derecha para apuntar. Acércate a una caja y toca ABRIR; recoge el loot caminando encima. Durante el vuelo toca SALTAR; en caída toca ABRIR PARACAÍDAS.</p><button id="go">MULTIJUGADOR</button><button id="solo" class="sec">JUGAR SOLO</button><button id="startRoom" style="display:none">INICIAR PARTIDA</button><button id="cf" class="sec">CONFIGURACIÓN</button></div>
+<div id="ov"><h1>ISLAND ROYALE</h1><p>Sobrevive a 14 bots y a la tormenta. Cada baja te da +25 de escudo.<br>PC: WASD · ratón · clic dispara · Espacio salta · Shift corre · E loot · 3/4 consumibles.<br>Móvil: joystick izquierdo, desliza a la derecha para apuntar. Acércate a una caja y toca ABRIR; recoge el loot caminando encima. Durante el vuelo toca SALTAR; en caída toca ABRIR PARACAÍDAS.</p><button id="go">MULTIJUGADOR</button><button id="solo" class="sec">JUGAR SOLO</button><button id="cf" class="sec">CONFIGURACIÓN</button></div>
+<div id="lobby" role="dialog" aria-modal="true" aria-labelledby="lobbyTitle" style="display:none">
+ <section id="lobbyCard">
+  <h2 id="lobbyTitle">LOBBY MULTIJUGADOR</h2>
+  <p id="lobbyConnection" data-state="connecting" role="status">Conectando al servidor…</p>
+  <p id="lobbyMessage" aria-live="polite"></p>
+  <div id="lobbyActions">
+   <button id="lobbyQuick" type="button">BUSCAR PARTIDA</button>
+   <button id="lobbyCreate" type="button">CREAR SALA</button>
+   <form id="joinRoomForm">
+    <label for="joinRoomCode">Unirse con código de invitación</label>
+    <div><input id="joinRoomCode" type="text" maxlength="12" autocomplete="off" autocapitalize="characters" placeholder="CÓDIGO" required><button type="submit">UNIRSE</button></div>
+   </form>
+   <button id="lobbyBack" class="secondary" type="button">VOLVER AL MENÚ</button>
+  </div>
+  <div id="lobbyRoom" style="display:none">
+   <div id="lobbyCodeBox">
+    <p id="lobbyCodeLabel">CÓDIGO REAL DE INVITACIÓN</p>
+    <strong id="lobbyCode">—</strong>
+    <div id="lobbyCodeActions"><button id="copyLobbyCode" type="button">COPIAR CÓDIGO</button><button id="shareLobbyInvite" type="button">COMPARTIR</button></div>
+   </div>
+   <p id="lobbyGameStatus">Esperando jugadores</p>
+   <div id="lobbyCount" aria-live="polite"></div>
+   <ul id="lobbyPlayers" aria-label="Jugadores de la sala"></ul>
+   <p id="lobbyHostHint"></p>
+   <button id="startRoom" type="button" disabled style="display:none">INICIAR PARTIDA</button>
+  </div>
+  <button id="lobbySolo" class="secondary" type="button">JUGAR SOLO</button>
+ </section>
+</div>
 <script src="/three.min.js"></script>
 <script src="/socket.io/socket.io.js"></script>
 <script src="/client/worldSeed.js"></script>
@@ -197,7 +255,7 @@ spawnPoint();
 const bots=[],NB=14;let alive=NB,kills=0,time=0,run=0,ammo=30,rl=0,fcd=0,fl=0,hm=0,firing=false;
 /* Red multijugador: sala real, jugadores remotos y acciones autorizadas por el servidor. */
 const humanPlayers=new Map(),RECONNECT_KEY='island-royale-session';
-let multiplayerSocket=null,multiplayerRoom=null,multiplayerPlayerId=null,matchStarted=false,networkStartPending=false,serverSpawned=false,hasConnectedBefore=false,multiplayerSequence=0,serverClockOffset=0;
+let multiplayerSocket=null,multiplayerRoom=null,multiplayerPlayerId=null,multiplayerInviteCode='',multiplayerConnectionState='connecting',matchStarted=false,networkStartPending=false,serverSpawned=false,hasConnectedBefore=false,multiplayerSequence=0,serverClockOffset=0;
 let savedPlayerName='Player';
 try{savedPlayerName=(localStorage.getItem('ir-player-name')||'Player').slice(0,32)}catch(e){}
 function readSession(){try{return JSON.parse(sessionStorage.getItem(RECONNECT_KEY)||'null')}catch{return null}}
@@ -236,19 +294,43 @@ function syncHumanPlayers(room){
  for(const p of room.players)ensureHumanPlayer(p);
  for(const [id,entry] of humanPlayers){if(!ids.has(id)){scene.remove(entry.m);humanPlayers.delete(id)}}
 }
-function beginMultiplayerMatch(){if(matchStarted)return;matchStarted=true;beginLocalMatch()}
+function beginMultiplayerMatch(){if(matchStarted)return;matchStarted=true;$('lobby').style.display='none';beginLocalMatch()}
+function setLobbyConnection(state){
+ multiplayerConnectionState=state;
+ const labels={connected:'Conectado al servidor',connecting:'Conectando al servidor…',disconnected:'Desconectado · intentando reconectar…',error:'No se pudo conectar al servidor'};
+ const el=$('lobbyConnection');el.dataset.state=state;el.textContent=labels[state]||labels.error;
+}
+function setLobbyMessage(message=''){ $('lobbyMessage').textContent=message }
+function showLobby(message=''){
+ $('ov').style.display='none';$('lobby').style.display='flex';
+ if(message)setLobbyMessage(message);
+ refreshRoomControls();
+}
+function updateLobbyPlayer(player){
+ if(!multiplayerRoom||!player?.id)return;
+ const index=multiplayerRoom.players.findIndex((entry)=>entry.id===player.id);
+ if(index<0)multiplayerRoom.players.push(player);
+ else multiplayerRoom.players[index]={...multiplayerRoom.players[index],...player};
+ refreshRoomControls();
+}
+function updateLobbyPlayerConnection(playerId,connected){
+ const player=multiplayerRoom?.players?.find((entry)=>entry.id===playerId);
+ if(player)player.connected=connected;
+ refreshRoomControls();
+}
 if(window.io){
  multiplayerSocket=window.io({autoConnect:true,reconnection:true});
  multiplayerSocket.on('connect',()=>{
+  setLobbyConnection('connected');
   const isReconnect=hasConnectedBefore;hasConnectedBefore=true;
   if(savedSession&&(!multiplayerPlayerId||isReconnect)&&!networkStartPending)void restoreMultiplayerSession();
  });
- multiplayerSocket.on('disconnect',()=>{if(multiplayerPlayerId)serverSpawned=false});
+ multiplayerSocket.on('disconnect',()=>{setLobbyConnection('disconnected');if(multiplayerPlayerId){serverSpawned=false;updateLobbyPlayerConnection(multiplayerPlayerId,false)}refreshRoomControls()});
  multiplayerSocket.on('room:state',payload=>{multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);if(multiplayerPlayerId)applySharedWorld(payload);refreshRoomControls()});
- multiplayerSocket.on('player:joined',payload=>ensureHumanPlayer(payload));
- multiplayerSocket.on('player:reconnected',payload=>ensureHumanPlayer(payload));
- multiplayerSocket.on('player:disconnected',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){entry.snapshot.connected=false;entry.m.visible=false}});
- multiplayerSocket.on('player:left',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){scene.remove(entry.m);humanPlayers.delete(payload.playerId)}});
+ multiplayerSocket.on('player:joined',payload=>{ensureHumanPlayer(payload);updateLobbyPlayer(payload)});
+ multiplayerSocket.on('player:reconnected',payload=>{ensureHumanPlayer(payload);updateLobbyPlayer(payload)});
+ multiplayerSocket.on('player:disconnected',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){entry.snapshot.connected=false;entry.m.visible=false}updateLobbyPlayerConnection(payload.playerId,false)});
+ multiplayerSocket.on('player:left',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){scene.remove(entry.m);humanPlayers.delete(payload.playerId)}if(multiplayerRoom)multiplayerRoom.players=multiplayerRoom.players.filter(player=>player.id!==payload.playerId);refreshRoomControls()});
  multiplayerSocket.on('player:spawned',payload=>{
   ensureHumanPlayer(payload);
   if(payload.id===multiplayerPlayerId){serverSpawned=true;pl.hp=payload.health;pl.sh=payload.shield;pl.alive=!payload.eliminated;pl.air='plane';pl.m.visible=false}
@@ -314,7 +396,7 @@ if(window.io){
   if(payload.playerId===multiplayerPlayerId)die();
  });
  multiplayerSocket.on('game:starting',()=>{toast('La partida comienza en breve');refreshRoomControls()});
- multiplayerSocket.on('game:start_cancelled',()=>toast('Faltan jugadores conectados; la sala sigue esperando'));
+ multiplayerSocket.on('game:start_cancelled',()=>{setLobbyMessage('Faltan jugadores conectados; la sala sigue esperando.');toast('Faltan jugadores conectados; la sala sigue esperando');refreshRoomControls()});
  multiplayerSocket.on('game:started',payload=>{
   multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);
   applySharedWorld(payload);
@@ -326,24 +408,45 @@ if(window.io){
   if(run)endGame(payload.winnerId===multiplayerPlayerId);
   refreshRoomControls();
  });
- multiplayerSocket.on('connect_error',()=>toast('No se pudo conectar al servidor multijugador'));
+ multiplayerSocket.on('server:error',payload=>{if(payload?.message)setLobbyMessage(payload.message)});
+ multiplayerSocket.on('connect_error',()=>{setLobbyConnection('error');setLobbyMessage('Comprueba tu conexión e inténtalo de nuevo.');toast('No se pudo conectar al servidor multijugador')});
 }
 function refreshRoomControls(){
- const startButton=$('startRoom'),goButton=$('go'),players=multiplayerRoom?.players||[];
+ const actions=$('lobbyActions'),roomPanel=$('lobbyRoom'),players=multiplayerRoom?.players||[];
+ const hasRoom=Boolean(multiplayerPlayerId&&multiplayerRoom);
+ actions.style.display=hasRoom?'none':'flex';roomPanel.style.display=hasRoom?'flex':'none';
+ $('lobbyQuick').disabled=$('lobbyCreate').disabled=$('joinRoomCode').disabled=networkStartPending;
+ $('joinRoomForm').querySelector('button').disabled=networkStartPending;
+ if(!hasRoom){$('startRoom').style.display='none';return}
+ const startButton=$('startRoom'),connectedPlayers=players.filter(p=>p.connected&&!p.eliminated);
  const host=multiplayerRoom?.hostPlayerId===multiplayerPlayerId;
- startButton.style.display=host&&multiplayerRoom.status==='waiting'&&players.filter(p=>p.connected&&!p.eliminated).length>=2?'block':'none';
- if(multiplayerPlayerId&&!matchStarted){
-  goButton.disabled=true;
-  goButton.textContent=multiplayerRoom.status==='starting'?'PREPARANDO PARTIDA':'ESPERANDO JUGADORES';
- }else if(!multiplayerPlayerId){
-  goButton.disabled=false;
-  goButton.textContent='MULTIJUGADOR';
+ const minimum=multiplayerRoom.minPlayersToStart??2;
+ $('lobbyCode').textContent=multiplayerInviteCode||'No disponible';
+ $('lobbyCount').textContent=`${connectedPlayers.length} / ${multiplayerRoom.maxPlayers} jugadores conectados`;
+ $('lobbyGameStatus').textContent=({
+  waiting:'Esperando jugadores',
+  starting:'Preparando partida…',
+  in_progress:'Partida en curso',
+  finished:'Partida finalizada'
+ })[multiplayerRoom.status]||'Estado de sala desconocido';
+ const list=$('lobbyPlayers');list.replaceChildren();
+ for(const player of players){
+  const row=document.createElement('li'),name=document.createElement('span'),state=document.createElement('span');
+  name.className='player-name';name.textContent=`${player.name}${player.id===multiplayerRoom.hostPlayerId?' · ANFITRIÓN':''}`;
+  state.className=`player-state${player.connected?'':' disconnected'}`;state.textContent=player.connected?'Conectado':'Reconectando…';
+  row.append(name,state);list.append(row);
  }
+ startButton.style.display=host&&multiplayerRoom.status==='waiting'?'block':'none';
+ startButton.disabled=multiplayerConnectionState!=='connected'||connectedPlayers.length<minimum;
+ $('lobbyHostHint').textContent=host
+  ?connectedPlayers.length<minimum?`Se necesitan ${minimum} jugadores conectados para iniciar.`:'Ya puedes iniciar la partida.'
+  :`El anfitrión controla el inicio. Se necesitan ${minimum} jugadores conectados.`;
 }
 async function rejoinSavedSession(){
  if(!savedSession||!multiplayerSocket?.connected)return false;
  const joined=await socketAck('room:join',{roomId:savedSession.roomId,playerName:savedPlayerName,reconnectToken:savedSession.reconnectToken});
  savedSession={...savedSession,playerId:joined.playerId};multiplayerPlayerId=joined.playerId;
+ multiplayerInviteCode=joined.inviteCode||'';
  saveSession(joined);if(ensureRoomWorld(joined.room))return true;
  multiplayerRoom=joined.room;syncServerClock(joined.room);resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
  if(resumePlayer)multiplayerSequence=resumePlayer.lastSequence+1;
@@ -357,26 +460,48 @@ async function rejoinSavedSession(){
    if(resumePlayer.eliminated){pl.dt=0;pl.ov=0;run=1}
   }else if(resumePlayer.eliminated){pl.alive=false;pl.hp=0;run=1;dstep(0)}
   else beginMultiplayerMatch();
- }else refreshRoomControls();
+ }else{showLobby();refreshRoomControls()}
  return true;
 }
 async function restoreMultiplayerSession(){
  if(networkStartPending||!savedSession)return;
  networkStartPending=true;
+ refreshRoomControls();
+ showLobby('Restaurando tu sala…');
  try{await rejoinSavedSession()}
- catch(e){clearSession();savedSession=null;multiplayerPlayerId=null;multiplayerRoom=null;toast('La sesión anterior expiró; puedes buscar otra sala')}
- finally{networkStartPending=false}
+ catch(e){clearSession();savedSession=null;multiplayerPlayerId=null;multiplayerRoom=null;multiplayerInviteCode='';showLobby('La sala anterior ya no está disponible. Puedes crear o buscar otra sala.');toast('La sesión anterior expiró; puedes buscar otra sala')}
+ finally{networkStartPending=false;refreshRoomControls()}
+}
+function connectMultiplayer(){
+ if(!multiplayerSocket)return Promise.reject(new Error('El cliente multijugador no está disponible'));
+ if(multiplayerSocket.connected)return Promise.resolve();
+ return new Promise((resolve,reject)=>{
+  let timeout;
+  const cleanup=()=>{clearTimeout(timeout);multiplayerSocket.off('connect',onConnect);multiplayerSocket.off('connect_error',onError)};
+  const onConnect=()=>{cleanup();resolve()};
+  const onError=(error)=>{cleanup();reject(error instanceof Error?error:new Error('No se pudo conectar al servidor'))};
+  timeout=setTimeout(()=>{cleanup();reject(new Error('Tiempo de conexión agotado'))},12000);
+  multiplayerSocket.once('connect',onConnect);
+  multiplayerSocket.once('connect_error',onError);
+  if(!multiplayerSocket.active)multiplayerSocket.connect();
+ });
+}
+function acceptJoinedRoom(joined){
+ multiplayerRoom=joined.room;multiplayerPlayerId=joined.playerId;multiplayerInviteCode=joined.inviteCode||'';
+ resumePlayer=joined.room.players.find(player=>player.id===joined.playerId)||null;
+ savedSession={roomId:joined.room.id,playerId:joined.playerId,reconnectToken:joined.reconnectToken};saveSession(joined);
+ if(ensureRoomWorld(joined.room))return;
+ syncServerClock(joined.room);syncHumanPlayers(joined.room);applySharedWorld(joined.room);
+ setLobbyMessage('');
+ showLobby();
+ if(joined.room.status==='in_progress')beginMultiplayerMatch();
 }
 async function joinOrCreateMultiplayer(){
  if(!multiplayerSocket||networkStartPending)return;
- networkStartPending=true;
+ networkStartPending=true;refreshRoomControls();
  try{
-  await new Promise((resolve,reject)=>{
-   multiplayerSocket.once('connect',resolve);
-   multiplayerSocket.once('connect_error',reject);
-   if(multiplayerSocket.connected)resolve();
-   else multiplayerSocket.connect();
-  });
+  setLobbyConnection('connecting');
+  await connectMultiplayer();
   if(savedSession){
    try{await rejoinSavedSession();return}catch(e){clearSession();savedSession=null}
   }
@@ -384,21 +509,78 @@ async function joinOrCreateMultiplayer(){
   let joined;
   if(found.room) joined=await socketAck('room:join',{roomId:found.room.id,playerName:savedPlayerName});
   else joined=await socketAck('room:create',{name:'Isla de '+savedPlayerName,isPrivate:false,maxPlayers:16,playerName:savedPlayerName});
-  multiplayerRoom=joined.room;multiplayerPlayerId=joined.playerId;resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
-  savedSession={roomId:joined.room.id,playerId:joined.playerId,reconnectToken:joined.reconnectToken};saveSession(joined);
-  if(ensureRoomWorld(joined.room)){
-   return;
-  }
-  syncServerClock(joined.room);
-   syncHumanPlayers(joined.room);applySharedWorld(joined.room);refreshRoomControls();
-   if(joined.room.status==='in_progress')beginMultiplayerMatch();
- }catch(e){toast(e instanceof Error?e.message:'Error al conectar')}
- finally{networkStartPending=false}
+  acceptJoinedRoom(joined);
+ }catch(e){const message=e instanceof Error?e.message:'Error al conectar';setLobbyMessage(message);toast(message)}
+ finally{networkStartPending=false;refreshRoomControls()}
+}
+async function createLobbyRoom(){
+ if(networkStartPending)return;
+ networkStartPending=true;refreshRoomControls();setLobbyMessage('Creando sala…');
+ try{
+  await connectMultiplayer();
+  const created=await socketAck('room:create',{name:'Isla de '+savedPlayerName,isPrivate:true,playerName:savedPlayerName});
+  acceptJoinedRoom(created);
+ }catch(e){const message=e instanceof Error?e.message:'No se pudo crear la sala';setLobbyMessage(message);toast(message)}
+ finally{networkStartPending=false;refreshRoomControls()}
+}
+async function joinLobbyByCode(code){
+ if(networkStartPending)return;
+ const inviteCode=code.trim().toUpperCase();
+ if(!inviteCode){setLobbyMessage('Escribe el código de invitación.');return}
+ networkStartPending=true;refreshRoomControls();setLobbyMessage('Buscando la sala…');
+ try{
+  await connectMultiplayer();
+  const joined=await socketAck('room:join',{inviteCode,playerName:savedPlayerName});
+  acceptJoinedRoom(joined);
+ }catch(e){const message=e instanceof Error?e.message:'No se pudo unir a la sala';setLobbyMessage(message);toast(message)}
+ finally{networkStartPending=false;refreshRoomControls()}
+}
+function openLobby(){
+ showLobby();
+ if(!multiplayerSocket){setLobbyConnection('error');setLobbyMessage('No se pudo cargar el cliente multijugador.');return}
+ if(multiplayerSocket.connected){setLobbyConnection('connected');return}
+ setLobbyConnection('connecting');
+ connectMultiplayer().catch(error=>{setLobbyConnection('error');setLobbyMessage(error.message||'No se pudo conectar al servidor')});
+}
+async function writeClipboard(text){
+ if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);return}
+ const field=document.createElement('textarea');field.value=text;field.setAttribute('readonly','');field.style.position='fixed';field.style.opacity='0';field.style.userSelect='text';field.style.webkitUserSelect='text';document.body.append(field);field.select();
+ const copied=document.execCommand('copy');field.remove();
+ if(!copied)throw new Error('El navegador no permitió copiar al portapapeles');
+}
+async function copyLobbyCode(){
+ if(!multiplayerInviteCode){setLobbyMessage('El servidor no proporcionó un código de invitación.');return}
+ try{await writeClipboard(multiplayerInviteCode);setLobbyMessage('Código copiado. Compártelo con quien quieras invitar.')}
+ catch(error){setLobbyMessage(error instanceof Error?error.message:'No se pudo copiar el código')}
+}
+async function shareLobbyInvite(){
+ if(!multiplayerInviteCode){setLobbyMessage('El servidor no proporcionó un código de invitación.');return}
+ const text=`Únete a mi sala de Island Royale. Código: ${multiplayerInviteCode}\n${location.href}`;
+ try{
+  if(navigator.share)await navigator.share({title:'Invitación a Island Royale',text});
+  else{await writeClipboard(text);setLobbyMessage('Invitación copiada. Envíala a tus amigos.')}
+ }catch(error){
+  if(error?.name!=='AbortError')setLobbyMessage(error instanceof Error?error.message:'No se pudo compartir la invitación');
+ }
+}
+function startSolo(){
+ clearSession();savedSession=null;multiplayerPlayerId=null;multiplayerRoom=null;multiplayerInviteCode='';
+ multiplayerSocket?.disconnect();$('lobby').style.display='none';$('ov').style.display='none';
+ for(const entry of humanPlayers.values())scene.remove(entry.m);
+ humanPlayers.clear();serverSpawned=false;matchStarted=false;
+ pl.alive=true;pl.hp=100;pl.sh=50;pl.inv=0;pl.ov=0;refill();beginLocalMatch(false);
 }
 $('startRoom').addEventListener('click',async()=>{
  try{await socketAck('room:start',{});refreshRoomControls()}
- catch(e){toast(e instanceof Error?e.message:'No se pudo iniciar')}
+ catch(e){const message=e instanceof Error?e.message:'No se pudo iniciar';setLobbyMessage(message);toast(message)}
 });
+$('lobbyQuick').addEventListener('click',()=>void joinOrCreateMultiplayer());
+$('lobbyCreate').addEventListener('click',()=>void createLobbyRoom());
+$('joinRoomForm').addEventListener('submit',event=>{event.preventDefault();void joinLobbyByCode($('joinRoomCode').value)});
+$('lobbyBack').addEventListener('click',()=>{if(multiplayerPlayerId)return;$('lobby').style.display='none';$('ov').style.display='flex';setLobbyMessage('')});
+$('copyLobbyCode').addEventListener('click',()=>void copyLobbyCode());
+$('shareLobbyInvite').addEventListener('click',()=>void shareLobbyInvite());
+$('lobbySolo').addEventListener('click',startSolo);
 const bc=[0xd23b3b,0x7a3bd2,0x2c2c34,0xd27a1f,0x1f9a6b];
 for(let i=0;i<NB;i++){let x,z;do{x=(R()-.5)*320;z=(R()-.5)*320}while(H(x,z)<3||Math.hypot(x-pl.p.x,z-pl.p.z)<60);const m=mk(bc[i%5],0x222222);m.position.set(x,H(x,z),z);scene.add(m);bots.push({m,p:m.position,hp:100,dead:0,ag:0,w:0,tx:x,tz:z,f:1+R()*2})}
 const sc={x:25,z:-15,r:235},sw=new T.Mesh(new T.CylinderGeometry(1,1,200,64,1,true),new T.MeshBasicMaterial({color:0x8a3bff,transparent:true,opacity:.22,side:T.DoubleSide,depthWrite:false,fog:false}));sw.position.set(sc.x,40,sc.z);scene.add(sw);
@@ -641,14 +823,9 @@ function beginLocalMatch(online=Boolean(multiplayerPlayerId)){
   }else deploy();
   if(!touch)$('c').requestPointerLock()
 }
-async function start(){
-  await joinOrCreateMultiplayer();
-  if(!matchStarted&&multiplayerPlayerId){
-    toast('Esperando a que comience la partida…');
-  }
-}
+function start(){$('joinRoomCode').value='';setLobbyMessage('');openLobby()}
 $('go').onclick=start;
-$('solo').onclick=()=>{clearSession();savedSession=null;multiplayerPlayerId=null;multiplayerRoom=null;multiplayerSocket?.disconnect();pl.alive=true;pl.hp=100;pl.sh=50;pl.inv=0;pl.ov=0;refill();beginLocalMatch(false)};
+$('solo').onclick=startSolo;
 addEventListener('keydown',e=>{if(e.code==='KeyP'){pause(S.paused?0:1);return}if(!pl.alive||S.paused)return;k[e.code]=true;if(e.code==='Space')pl.jump=1;if(e.code==='KeyR')reload();if(e.code==='KeyE')interactLoot();if(e.code==='Digit3')useMed();if(e.code==='Digit4')useShield();if(e.code==='Digit1')swap(0);if(e.code==='Digit2')swap(1)});addEventListener('keyup',e=>k[e.code]=false);
 addEventListener('mousemove',e=>{if(document.pointerLockElement&&run){pl.yaw-=e.movementX*.0025*S.sens;pl.pitch=Math.max(-.6,Math.min(1.2,pl.pitch-e.movementY*.0025*S.sens))}});
 addEventListener('mousedown',e=>{if(!canAct()||touch||S.paused)return;if(!document.pointerLockElement)$('c').requestPointerLock();firing=true});addEventListener('mouseup',()=>{if(!touch)firing=false});

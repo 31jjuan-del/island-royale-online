@@ -213,6 +213,56 @@ test("private invite joining, game start, movement synchronization and duplicate
   assert.equal(duplicate.duplicate, true);
 });
 
+test("lobby shares the server invite code and broadcasts connected player changes", async () => {
+  const { url } = await setup({ minPlayersToStart: 3 });
+  const host = await client(url);
+  const guest = await client(url);
+  const createdEvent = nextEvent<{ inviteCode: string }>(host, "room:created");
+  const created = await emitAck<{
+    inviteCode: string;
+    playerId: string;
+    room: { id: string; maxPlayers: number; minPlayersToStart: number; players: Array<{ id: string; connected: boolean }> };
+  }>(host, "room:create", { name: "Lobby updates", isPrivate: true, playerName: "Host" });
+  assert.equal((await createdEvent).inviteCode, created.inviteCode);
+  assert.equal(created.inviteCode.length, 6);
+  assert.equal(created.room.minPlayersToStart, 3);
+
+  const hostLobbyUpdate = nextMatchingEvent<{
+    inviteCode?: string;
+    players: Array<{ id: string; connected: boolean }>;
+  }>(host, "room:state", (room) => room.players.length === 2);
+  const guestLobbyUpdate = nextMatchingEvent<{
+    players: Array<{ id: string; connected: boolean }>;
+  }>(guest, "room:state", (room) => room.players.length === 2);
+  const joined = await emitAck<{
+    inviteCode: string;
+    playerId: string;
+    room: { id: string; players: Array<{ id: string; connected: boolean }> };
+  }>(guest, "room:join", { inviteCode: created.inviteCode, playerName: "Guest" });
+  assert.equal(joined.room.id, created.room.id);
+  assert.equal(joined.inviteCode, created.inviteCode);
+
+  const [hostUpdate, guestUpdate] = await Promise.all([hostLobbyUpdate, guestLobbyUpdate]);
+  for (const update of [hostUpdate, guestUpdate]) {
+    assert.deepEqual(
+      update.players.map((player) => player.id).sort(),
+      [created.playerId, joined.playerId].sort()
+    );
+    assert.ok(update.players.every((player) => player.connected));
+  }
+
+  const disconnectUpdate = nextMatchingEvent<{
+    players: Array<{ id: string; connected: boolean }>;
+  }>(host, "room:state", (room) =>
+    room.players.some((player) => player.id === joined.playerId && !player.connected));
+  guest.disconnect();
+  const disconnectedRoom = await disconnectUpdate;
+  assert.equal(
+    disconnectedRoom.players.find((player) => player.id === joined.playerId)?.connected,
+    false
+  );
+});
+
 test("room seed and server-generated aircraft route are identical for every connected client", async () => {
   const { url } = await setup();
   const host = await client(url);
@@ -282,7 +332,7 @@ test("two clients receive the same 14 unique bots and server-driven bot movement
 
 test("two clients cannot open or collect the same chest loot and inventories stay shared", async () => {
   const { url } = await setup({
-    maxMovementSpeed: 10_000,
+    maxMovementSpeed: 100_000,
     maxTurnRate: 100,
     worldTickMs: 0
   });

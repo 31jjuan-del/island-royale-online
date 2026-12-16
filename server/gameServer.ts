@@ -53,6 +53,7 @@ type Room = {
   isPrivate: boolean;
   status: RoomStatus;
   maxPlayers: number;
+  minPlayersToStart: number;
   hostPlayerId: string;
   players: Map<string, Player>;
   bots: Bot[];
@@ -182,6 +183,7 @@ function snapshot(
     status: room.status,
     hostPlayerId: room.hostPlayerId,
     maxPlayers: room.maxPlayers,
+    minPlayersToStart: room.minPlayersToStart,
     players: [...room.players.values()].map(publicPlayer),
     createdAt: room.createdAt,
     worldSeed: room.worldSeed,
@@ -319,6 +321,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       isPrivate: input.isPrivate === true,
       status: "waiting",
       maxPlayers: requestedMax,
+      minPlayersToStart,
       hostPlayerId: "",
       players: new Map(),
       bots,
@@ -889,6 +892,7 @@ export function createGameServer(options: GameServerOptions = {}) {
         room: snapshot(joined.room, now(), stormStartDelayMs, initialStormRadius),
         playerId: joined.player.id,
         reconnectToken: joined.player.reconnectToken,
+        inviteCode: joined.room.inviteCode,
         reconnected: joined.reconnected
       };
       socket.emit("room:joined", response);
@@ -1380,6 +1384,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       joined.player.connected = false;
       joined.player.disconnectedAt = now();
       io.to(`room:${joined.room.id}`).emit("player:disconnected", { playerId: joined.player.id });
+      emitRoomState(joined.room);
       const timer = setTimeout(() => {
         disconnectTimers.delete(joined.player.id);
         if (joined.player.connected) return;
