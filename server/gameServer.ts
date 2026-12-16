@@ -30,7 +30,7 @@ type Player = PlayerSnapshot & {
   socketId: string;
   reconnectToken: string;
   disconnectedAt?: number;
-  lastMovementAt?: number;
+  lastMovementAt: number;
   spawned: boolean;
   recentActions: Set<string>;
   lastShotAt: Map<string, number>;
@@ -399,6 +399,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       spawned: false,
       airState: null,
       lastSequence: -1,
+      lastMovementAt: now(),
       recentActions: new Set(),
       lastShotAt: new Map(),
       inventory: createInventory()
@@ -1011,9 +1012,7 @@ export function createGameServer(options: GameServerOptions = {}) {
         return { ignored: true, reason: "stale_sequence" };
       }
       if (!joined.player.spawned) throw new Error("Player must complete the server-authorized spawn first");
-      const elapsedSeconds = joined.player.lastMovementAt === undefined
-        ? 1
-        : Math.max(0.05, Math.min(1, (now() - joined.player.lastMovementAt) / 1000));
+      const elapsedSeconds = Math.max(0.05, Math.min(1, (now() - joined.player.lastMovementAt) / 1000));
       const yawDelta = Math.atan2(
         Math.sin(raw.rotation.y - joined.player.rotation.y),
         Math.cos(raw.rotation.y - joined.player.rotation.y)
