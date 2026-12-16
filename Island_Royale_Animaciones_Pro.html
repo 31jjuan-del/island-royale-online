@@ -244,7 +244,7 @@ if(window.io){
   if(savedSession&&(!multiplayerPlayerId||isReconnect)&&!networkStartPending)void restoreMultiplayerSession();
  });
  multiplayerSocket.on('disconnect',()=>{if(multiplayerPlayerId)serverSpawned=false});
- multiplayerSocket.on('room:state',payload=>{multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);refreshRoomControls()});
+ multiplayerSocket.on('room:state',payload=>{multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);if(multiplayerPlayerId)applySharedWorld(payload);refreshRoomControls()});
  multiplayerSocket.on('player:joined',payload=>ensureHumanPlayer(payload));
  multiplayerSocket.on('player:reconnected',payload=>ensureHumanPlayer(payload));
  multiplayerSocket.on('player:disconnected',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){entry.snapshot.connected=false;entry.m.visible=false}});
@@ -259,6 +259,11 @@ if(window.io){
   entry.target.set(payload.position.x,payload.position.y,payload.position.z);entry.m.rotation.y=(payload.rotation.y||0)+Math.PI;
  });
  multiplayerSocket.on('combat:hit',payload=>{
+  if(payload.targetType==='bot'){
+   const bot=bots.find(item=>item.botId===payload.targetId);
+   if(bot){bot.hp=payload.health;if(payload.eliminated)bot.serverEliminated=true}
+   return;
+  }
   if(payload.targetId===multiplayerPlayerId){
    pl.hp=payload.health;pl.sh=payload.shield;$('hp').firstElementChild.style.width=pl.hp+'%';$('sh').firstElementChild.style.width=pl.sh+'%';
    if(payload.eliminated)die();
@@ -269,6 +274,31 @@ if(window.io){
   if(payload.playerId!==multiplayerPlayerId)return;
   pl.hp=payload.health;pl.sh=payload.shield;
   if(payload.eliminated)die();
+ });
+ multiplayerSocket.on('bots:state',payload=>syncBots(payload.bots,payload.serverNow));
+ multiplayerSocket.on('bot:eliminated',payload=>{
+  const bot=bots.find(item=>item.botId===payload.botId);
+  if(bot){bot.serverEliminated=true;bot.hp=0;bot.dead=.01;bot.movement={moving:false,aiming:false,firing:false}}
+  if(payload.eliminatedBy===multiplayerPlayerId){kills++;toast('☠ BOT ELIMINADO  +25 🛡')}
+ });
+ multiplayerSocket.on('bot:shot',payload=>{
+  if(payload.targetPlayerId!==multiplayerPlayerId)return;
+  const bot=bots.find(item=>item.botId===payload.botId);if(!bot)return;
+  bot.m.updateMatrixWorld();tracer(bot.m.localToWorld(mz.set(.3,1.35,1)).clone(),V(pl.p.x,pl.p.y+1.2,pl.p.z));
+ });
+ multiplayerSocket.on('loot:state',payload=>syncLootState(payload));
+ multiplayerSocket.on('loot:opened',payload=>{
+  const chest=chests.find(item=>item.userData.id===payload.chestId);
+  if(chest&&!chest.userData.opened){chest.userData.opened=true;chest.userData.lid.rotation.x=-1.05;chest.userData.lid.position.y=.95}
+ });
+ multiplayerSocket.on('inventory:state',payload=>{
+  if(payload.playerId===multiplayerPlayerId)syncInventory(payload.inventory);
+ });
+ multiplayerSocket.on('inventory:reload_started',payload=>{
+  if(payload.playerId===multiplayerPlayerId){rl=Math.max(0,(payload.endsAt-(Date.now()+serverClockOffset))/1000);toast('Recargando…')}
+ });
+ multiplayerSocket.on('inventory:reload_completed',payload=>{
+  if(payload.playerId===multiplayerPlayerId)rl=0;
  });
  multiplayerSocket.on('storm:state',payload=>{
   if(multiplayerRoom)multiplayerRoom.storm=payload;
@@ -287,6 +317,7 @@ if(window.io){
  multiplayerSocket.on('game:start_cancelled',()=>toast('Faltan jugadores conectados; la sala sigue esperando'));
  multiplayerSocket.on('game:started',payload=>{
   multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);
+  applySharedWorld(payload);
   resumePlayer=payload.players.find(p=>p.id===multiplayerPlayerId)||resumePlayer;
   beginMultiplayerMatch();refreshRoomControls();
  });
@@ -317,6 +348,7 @@ async function rejoinSavedSession(){
  multiplayerRoom=joined.room;syncServerClock(joined.room);resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
  if(resumePlayer)multiplayerSequence=resumePlayer.lastSequence+1;
  syncHumanPlayers(joined.room);
+ applySharedWorld(joined.room);
  if(joined.room.status==='in_progress'&&resumePlayer){
   if(matchStarted){
    pl.hp=resumePlayer.health;pl.sh=resumePlayer.shield;pl.alive=!resumePlayer.eliminated;
@@ -358,7 +390,7 @@ async function joinOrCreateMultiplayer(){
    return;
   }
   syncServerClock(joined.room);
-   syncHumanPlayers(joined.room);refreshRoomControls();
+   syncHumanPlayers(joined.room);applySharedWorld(joined.room);refreshRoomControls();
    if(joined.room.status==='in_progress')beginMultiplayerMatch();
  }catch(e){toast(e instanceof Error?e.message:'Error al conectar')}
  finally{networkStartPending=false}
@@ -398,23 +430,85 @@ function exposed(eye){const p=pl.p,dx=p.x-eye.x,dz=p.z-eye.z,l=Math.hypot(dx,dz)
 /*WEAPONS*/
 const WP=[{n:'RIFLE',mag:30,r0:90,m:30,res:90,rate:.11,dmg:25,hd:60,spr:.012,rt:1.6,rec:.012,snd:[1800,.12,.5],auto:1,len:.85},{n:'PISTOLA',mag:12,r0:48,m:12,res:48,rate:.28,dmg:34,hd:80,spr:.004,rt:1.1,rec:.03,snd:[1100,.15,.6],auto:0,len:.45}];pl.w=0;pl.kick=0;pl.held=0;
 /* LOOT: cofres, munición y consumibles */
-const loot=[],chests=[];let medkits=0,shieldCells=0,nearLoot=null;
+const loot=[],chests=[],pendingLootIds=new Set();let medkits=0,shieldCells=0,nearLoot=null;
 const lootMat={ammo:mat(0xffd34e,{metalness:.25}),med:mat(0x39df79,{metalness:.15}),shield:mat(0x42bfff,{metalness:.25}),chest:mat(0x9a5a24,{metalness:.15}),gold:mat(0xffc83d,{metalness:.3})};
-function makeLoot(type,x,z,n=1){const y=H(x,z);let geo,col;if(type==='ammo'){geo=new T.BoxGeometry(.42,.25,.3);col=lootMat.ammo}else if(type==='med'){geo=new T.BoxGeometry(.34,.42,.24);col=lootMat.med}else{geo=new T.OctahedronGeometry(.27,0);col=lootMat.shield}const m=new T.Mesh(geo,col);m.position.set(x,y+.35,z);m.castShadow=true;m.userData={type,n,base:y+.35,phase:R()*6.28};scene.add(m);loot.push(m);return m}
-function makeChest(x,z){const g=new T.Group(),base=H(x,z);const body=new T.Mesh(new T.BoxGeometry(1.15,.62,.8),lootMat.chest),lid=new T.Mesh(new T.BoxGeometry(1.2,.2,.84),lootMat.gold);body.position.y=.38;lid.position.y=.79;g.add(body,lid);g.position.set(x,base,z);g.rotation.y=R()*6.28;g.userData={opened:false,lid};scene.add(g);chests.push(g);return g}
+function makeLoot(type,x,z,n=1,id=null){const y=H(x,z);let geo,col;if(type==='ammo'){geo=new T.BoxGeometry(.42,.25,.3);col=lootMat.ammo}else if(type==='med'){geo=new T.BoxGeometry(.34,.42,.24);col=lootMat.med}else{geo=new T.OctahedronGeometry(.27,0);col=lootMat.shield}const m=new T.Mesh(geo,col);m.position.set(x,y+.35,z);m.castShadow=true;m.userData={id,type,n,base:y+.35,phase:R()*6.28};scene.add(m);loot.push(m);return m}
+function makeChest(x,z,id=null){const g=new T.Group(),base=H(x,z);const body=new T.Mesh(new T.BoxGeometry(1.15,.62,.8),lootMat.chest),lid=new T.Mesh(new T.BoxGeometry(1.2,.2,.84),lootMat.gold);body.position.y=.38;lid.position.y=.79;g.add(body,lid);g.position.set(x,base,z);g.rotation.y=R()*6.28;g.userData={id,opened:false,lid};scene.add(g);chests.push(g);return g}
+function syncBots(snapshots,serverNow=Date.now()){
+ if(!Array.isArray(snapshots))return;
+ snapshots.forEach((state,index)=>{
+  let bot=bots[index];if(!bot)return;
+  const first=!bot.botId;bot.botId=state.id;bot.hp=state.health;bot.serverState=state.state;bot.serverAirState=state.airState;bot.serverEliminated=state.eliminated;
+  bot.serverTarget=state.targetPlayerId;bot.see=state.movement.aiming;bot.serverMoving=state.movement.moving;bot.serverFiring=state.movement.firing;
+  bot.air=state.airState==='landed'?0:1;bot.land=V(state.landPosition.x,state.landPosition.y,state.landPosition.z);
+  bot.target=bot.target||V(state.position.x,state.position.y,state.position.z);bot.target.set(state.position.x,state.position.y,state.position.z);
+  if(first)bot.p.set(state.position.x,state.position.y,state.position.z);
+  bot.m.visible=state.visible&&(!state.eliminated||serverNow-(state.eliminatedAt||serverNow)<4000);
+  bot.m.rotation.y=state.rotation.y;
+  if(state.airState==='chute'&&!bot.ch)bot.ch=mkChute([0xd23b3b,0x7a3bd2,0x1f9a6b][index%3]);
+  bot.dead=state.eliminated?Math.max(.01,(serverNow-(state.eliminatedAt||serverNow))/1000):0;
+  if(state.eliminated&&bot.dead>4)bot.m.visible=false;
+ });
+ alive=snapshots.filter(bot=>!bot.eliminated).length;
+}
+function syncInventory(inventory){
+ if(!inventory)return;
+ medkits=inventory.medkits;shieldCells=inventory.shieldCells;
+ for(const w of WP){const state=inventory.weapons[w.n];if(state){w.m=state.magazine;w.res=state.reserve}}
+ const selected=WP.findIndex(w=>w.n===inventory.selectedWeaponId);
+ if(selected>=0){pl.w=selected;ammo=WP[selected].m;const gun=pl.m.userData&&pl.m.userData.gun;if(gun)gun.scale.z=WP[selected].len/.85}
+ $('bag').textContent='BOTIQUÍN ×'+medkits+' · ESCUDO ×'+shieldCells;
+}
+function syncLootState(state){
+ if(!state)return;
+ if(Array.isArray(state.chests)){
+  const original=chests.slice(),existing=new Map(original.filter(chest=>chest.userData.id).map(chest=>[chest.userData.id,chest])),used=new Set();
+  const next=[];
+  state.chests.forEach((data,index)=>{
+   let chest=existing.get(data.id);
+   if(!chest)chest=original.find(item=>!used.has(item)&&!item.userData.id);
+   if(!chest)chest=makeChest(data.position.x,data.position.z,data.id);
+   used.add(chest);existing.delete(data.id);chest.userData.id=data.id;chest.position.set(data.position.x,data.position.y,data.position.z);
+   chest.rotation.y=data.rotation;chest.userData.opened=data.opened;
+   chest.userData.lid.rotation.x=data.opened?-1.05:0;chest.userData.lid.position.y=data.opened?.95:.79;
+   next.push(chest);
+  });
+  for(const chest of original)if(!used.has(chest))scene.remove(chest);
+  chests.splice(0,chests.length,...next);
+ }
+ if(Array.isArray(state.loot)){
+  const existing=new Map(loot.filter(item=>item.userData.id).map(item=>[item.userData.id,item]));
+  const next=[];
+  for(const data of state.loot){
+   let item=existing.get(data.id);
+   if(item){existing.delete(data.id);item.userData.n=data.amount;item.userData.base=data.position.y+.35}
+   else item=makeLoot(data.type,data.position.x,data.position.z,data.amount,data.id);
+   item.position.set(data.position.x,data.position.y+.35,data.position.z);next.push(item);
+  }
+  for(const item of existing.values())scene.remove(item);
+  loot.splice(0,loot.length,...next);
+ }
+}
+function applySharedWorld(room){
+ if(!room)return;
+ syncBots(room.bots,room.serverNow);
+ syncLootState({chests:room.chests,loot:room.loot});
+ const self=room.players&&room.players.find(player=>player.id===multiplayerPlayerId);
+ if(self)syncInventory(self.inventory);
+}
 function scatterLoot(){for(let i=0;i<22;i++){let x,z,tries=0;do{x=(R()-.5)*340;z=(R()-.5)*340;tries++}while((H(x,z)<2.5||Math.hypot(x-pl.p.x,z-pl.p.z)<25)&&tries<80);if(H(x,z)>2.5)makeChest(x,z)} }
-function chestOpen(c){if(!c||c.userData.opened)return;c.userData.opened=true;c.userData.lid.rotation.x=-1.05;c.userData.lid.position.y=.95;const x=c.position.x,z=c.position.z;const drops=['ammo','ammo','med','shield'];for(let i=0;i<3;i++){const a=R()*6.28,r=.7+R()*.7;makeLoot(drops[(R()*drops.length)|0],x+Math.cos(a)*r,z+Math.sin(a)*r, drops[0]==='ammo'?30:1)}burst(V(x,H(x,z)+1,z),0xffd24a,12);snd(620,.18,.35);toast('¡CAJA ABIERTA!');}
-function collectLoot(m){if(!m||!m.parent)return;const u=m.userData; if(u.type==='ammo'){WP[0].res+=u.n;WP[1].res+=Math.ceil(u.n*.55);toast('+'+u.n+' MUNICIÓN')}else if(u.type==='med'){medkits=Math.min(5,medkits+1);toast('BOTIQUÍN +1')}else if(u.type==='shield'){shieldCells=Math.min(5,shieldCells+1);toast('CARGA DE ESCUDO +1')}scene.remove(m);const i=loot.indexOf(m);if(i>=0)loot.splice(i,1);}
-function useMed(){if(multiplayerPlayerId){toast('Inventario compartido aún no disponible');return}if(!canAct()||medkits<1||pl.hp>=100)return;medkits--;heal(45,0);snd(520,.2,.3);toast('BOTIQUÍN USADO')}
-function useShield(){if(multiplayerPlayerId){toast('Inventario compartido aún no disponible');return}if(!canAct()||shieldCells<1||pl.sh>=100)return;shieldCells--;heal(40,1);snd(760,.2,.3);toast('ESCUDO +40')}
-function lootStep(dt){nearLoot=null;let best=4.2;for(const c of chests){if(c.userData.opened)continue;const d=Math.hypot(c.position.x-pl.p.x,c.position.z-pl.p.z);if(d<best){best=d;nearLoot=c}}for(const m of [...loot]){if(!m.parent)continue;m.rotation.y+=dt*1.4;m.position.y=m.userData.base+Math.sin(time*3+m.userData.phase)*.1;const d=Math.hypot(m.position.x-pl.p.x,m.position.z-pl.p.z);if(d<1.8)collectLoot(m)}const b=$('lootAct');b.style.display=nearLoot&&canAct()?'block':'none';b.textContent=nearLoot?'ABRIR CAJA':'RECOGER';$('bag').textContent='BOTIQUÍN ×'+medkits+' · ESCUDO ×'+shieldCells;}
+function chestOpen(c){if(!c||c.userData.opened)return;if(multiplayerPlayerId){socketAck('loot:open',{chestId:c.userData.id}).catch(e=>toast(e.message));return}c.userData.opened=true;c.userData.lid.rotation.x=-1.05;c.userData.lid.position.y=.95;const x=c.position.x,z=c.position.z;const drops=['ammo','ammo','med','shield'];for(let i=0;i<3;i++){const a=R()*6.28,r=.7+R()*.7;makeLoot(drops[(R()*drops.length)|0],x+Math.cos(a)*r,z+Math.sin(a)*r, drops[0]==='ammo'?30:1)}burst(V(x,H(x,z)+1,z),0xffd24a,12);snd(620,.18,.35);toast('¡CAJA ABIERTA!');}
+function collectLoot(m){if(!m||!m.parent)return;const u=m.userData;if(multiplayerPlayerId){if(!u.id||pendingLootIds.has(u.id))return;pendingLootIds.add(u.id);socketAck('loot:pickup',{lootId:u.id}).catch(e=>toast(e.message)).finally(()=>pendingLootIds.delete(u.id));return}if(u.type==='ammo'){WP[0].res+=u.n;WP[1].res+=Math.ceil(u.n*.55);toast('+'+u.n+' MUNICIÓN')}else if(u.type==='med'){medkits=Math.min(5,medkits+1);toast('BOTIQUÍN +1')}else if(u.type==='shield'){shieldCells=Math.min(5,shieldCells+1);toast('CARGA DE ESCUDO +1')}scene.remove(m);const i=loot.indexOf(m);if(i>=0)loot.splice(i,1);}
+function useMed(){if(!canAct())return;if(multiplayerPlayerId){socketAck('inventory:use',{item:'med'}).then(()=>snd(520,.2,.3)).catch(e=>toast(e.message));return}if(medkits<1||pl.hp>=100)return;medkits--;heal(45,0);snd(520,.2,.3);toast('BOTIQUÍN USADO')}
+function useShield(){if(!canAct())return;if(multiplayerPlayerId){socketAck('inventory:use',{item:'shield'}).then(()=>snd(760,.2,.3)).catch(e=>toast(e.message));return}if(shieldCells<1||pl.sh>=100)return;shieldCells--;heal(40,1);snd(760,.2,.3);toast('ESCUDO +40')}
+function lootStep(dt){nearLoot=null;let best=4.2;for(const c of chests){if(c.userData.opened)continue;const d=Math.hypot(c.position.x-pl.p.x,c.position.z-pl.p.z);if(d<best){best=d;nearLoot=c}}for(const m of [...loot]){if(!m.parent)continue;m.rotation.y+=dt*1.4;m.position.y=m.userData.base+Math.sin(time*3+m.userData.phase)*.1;const d=Math.hypot(m.position.x-pl.p.x,m.position.z-pl.p.z);if(d<1.8&&canAct())collectLoot(m)}const b=$('lootAct');b.style.display=nearLoot&&canAct()?'block':'none';b.textContent=nearLoot?'ABRIR CAJA':'RECOGER';$('bag').textContent='BOTIQUÍN ×'+medkits+' · ESCUDO ×'+shieldCells;}
 function interactLoot(){if(!canAct()||!nearLoot)return;chestOpen(nearLoot);nearLoot=null;$('lootAct').style.display='none'}
 $('lootAct').addEventListener('click',interactLoot);$('useMedBtn').addEventListener('click',useMed);$('useShieldBtn').addEventListener('click',useShield);
 scatterLoot();
 function refill(){WP.forEach(w=>{w.m=w.mag;w.res=w.r0});ammo=WP[pl.w].m}
-function reload(){const w=WP[pl.w];if(!canAct()||rl>0||ammo>=w.mag||w.res<=0)return false;rl=w.rt;toast('Recargando…');return true}
-function reloadDone(){const w=WP[pl.w],n=Math.min(w.mag-ammo,w.res);ammo+=n;w.res-=n}
-function swap(i){if(!canAct()||i===pl.w||!WP[i])return false;WP[pl.w].m=ammo;rl=0;pl.w=i;ammo=WP[i].m;fcd=.3;const g=pl.m.userData&&pl.m.userData.gun;if(g)g.scale.z=WP[i].len/.85;pl.swapT=.3;toast(WP[i].n);return true}
+function reload(){const w=WP[pl.w];if(!canAct()||rl>0||ammo>=w.mag||w.res<=0)return false;if(multiplayerPlayerId){rl=w.rt;socketAck('inventory:reload',{weaponId:w.n}).catch(e=>{rl=0;toast(e.message)});toast('Recargando…');return true}rl=w.rt;toast('Recargando…');return true}
+function reloadDone(){if(multiplayerPlayerId)return;const w=WP[pl.w],n=Math.min(w.mag-ammo,w.res);ammo+=n;w.res-=n}
+function swap(i){if(!canAct()||i===pl.w||!WP[i])return false;if(multiplayerPlayerId){socketAck('inventory:select-weapon',{weaponId:WP[i].n}).catch(e=>toast(e.message));return true}WP[pl.w].m=ammo;rl=0;pl.w=i;ammo=WP[i].m;fcd=.3;const g=pl.m.userData&&pl.m.userData.gun;if(g)g.scale.z=WP[i].len/.85;pl.swapT=.3;toast(WP[i].n);return true}
 function gunAnim(dt){const g=pl.m.userData.gun,w=WP[pl.w];pl.kick=Math.max(0,pl.kick-dt*10);g.position.z=.5-pl.kick*.15;g.rotation.x=rl>0?Math.sin(Math.min(1,(w.rt-rl)/w.rt)*Math.PI)*.9:0}
 /*/WEAPONS*/
 /*VITALS*/
@@ -435,6 +529,12 @@ const ch=V(pl.p.x,pl.p.y+(pl.crouch?1.1:1.5),pl.p.z),st=o.clone().addScaledVecto
 let hb=null,hd=0;for(const b of bots){if(b.dead)continue;const c=b.p;let a=rsph(o,d,c.x,c.y+1.85,c.z,.34);if(a>0&&a<ht){ht=a;hb=b;hd=1}else{a=rsph(o,d,c.x,c.y+1.05,c.z,.75);if(a>0&&a<ht){ht=a;hb=b;hd=0}}}
 const e=o.clone().addScaledVector(d,ht),u=block(ch,e);if(u<.999){e.lerpVectors(ch,e.clone(),u);hb=null}pl.m.updateMatrixWorld();tracer(pl.m.localToWorld(mz.set(.3,1.35,1)),e);ml.position.copy(mz);ml.intensity=5;snd(...WP[pl.w].snd);
 pl.pitch+=WP[pl.w].rec;pl.yaw+=(R()-.5)*WP[pl.w].rec*.5;
+if(multiplayerPlayerId){
+ if(hb){burst(e,hd?0xffd24a:0xff4a3a,8);hm=.12;$('ch').style.transform='scale(2.4)'}
+ socketAck('combat:fire',{actionId:crypto.randomUUID?crypto.randomUUID():String(Date.now())+':'+multiplayerSequence,weaponId:WP[pl.w].n,origin:{x:o.x,y:o.y,z:o.z},direction:{x:d.x,y:d.y,z:d.z}})
+  .catch(error=>{ammo++;WP[pl.w].m=ammo;toast(error.message)});
+ return;
+}
 if(hb){hit(hb,hd?WP[pl.w].hd:WP[pl.w].dmg);burst(e,hd?0xffd24a:0xff4a3a,8);hm=.12;$('ch').style.transform='scale(2.4)'}else{
  let humanTarget=null,humanDot=-1;
  for(const [id,entry] of humanPlayers){
@@ -457,7 +557,7 @@ p.x+=(-s*iz+c*ix)*sp*dt;p.z+=(-c*iz-s*ix)*sp*dt;const rr=Math.hypot(p.x,p.z);if(
 if(pl.jump&&pl.g){pl.vy=9.5;pl.g=0}pl.jump=0;pl.vy-=28*dt;p.y+=pl.vy*dt;const gy=Math.max(H(p.x,p.z),-.9);if(p.y<=gy){p.y=gy;pl.vy=0;pl.g=1}else pl.g=0;
 pl.m.position.copy(p);pl.m.rotation.y=pl.yaw+Math.PI;
 if(Math.hypot(p.x-sc.x,p.z-sc.z)>sc.r)hurt(3*dt,1);
-if(fcd>0)fcd-=dt;if(rl>0&&(rl-=dt)<=0)reloadDone();if(!firing)pl.held=0;else if(WP[pl.w].auto||!pl.held){const a0=ammo;fire();if(ammo<a0)pl.held=1}
+if(fcd>0)fcd-=dt;if(rl>0){if(multiplayerPlayerId)rl=Math.max(.001,rl-dt);else if((rl-=dt)<=0)reloadDone()}if(!firing)pl.held=0;else if(WP[pl.w].auto||!pl.held){const a0=ammo;fire();if(ammo<a0)pl.held=1}
 cam.fov+=((run_&&l>.1?S.fov+8:S.fov)-cam.fov)*dt*6;cam.updateProjectionMatrix()}
 function camStep(){const p=pl.p,d=dir(pl.yaw,pl.pitch),s=Math.sin(pl.yaw),c=Math.cos(pl.yaw);
 const cx=p.x-d.x*4.2+c*.9,cz=p.z-d.z*4.2-s*.9;let cy=p.y+1.9-d.y*4.2;const g=H(cx,cz)+.6;if(cy<g)cy=g;cam.position.set(cx,cy,cz);cam.rotation.set(pl.pitch,pl.yaw,0)}
@@ -488,7 +588,7 @@ mg.fillStyle='#f33';bots.forEach(b=>{if(!b.dead){mg.fillRect((b.p.x+220)*kk-1.5,
 mg.save();mg.translate((pl.p.x+220)*kk,(pl.p.z+220)*kk);mg.rotate(Math.atan2(-Math.cos(pl.yaw),-Math.sin(pl.yaw)));mg.fillStyle='#fff';mg.beginPath();mg.moveTo(7,0);mg.lineTo(-4,4);mg.lineTo(-4,-4);mg.fill();mg.restore();if(DR.on){const q=v=>[(v.x+220)*kk,(v.z+220)*kk];mg.strokeStyle='#fff';mg.setLineDash([4,3]);mg.beginPath();mg.moveTo(...q(DR.a));mg.lineTo(...q(DR.b));mg.stroke();mg.setLineDash([]);mg.fillStyle='#ffd24a';const a=q(plane.position);mg.fillRect(a[0]-3,a[1]-3,6,6)}}
 function hud(dt){gunAnim(dt);$('sh').firstElementChild.style.width=pl.sh+'%';$('hp').firstElementChild.style.width=pl.hp+'%';$('am').textContent=rl>0?'RECARGANDO…':WP[pl.w].n+' '+ammo+' / '+WP[pl.w].res;
 const humans=multiplayerRoom?.players?.filter(p=>p.connected&&!p.eliminated).length;
-$('top').innerHTML=multiplayerPlayerId?'👥 '+(humans||1)+' humanos · ☠ '+kills+'<br>🤖 '+alive+' bots locales · 🌀 '+(sc.r|0)+' m':'👥 '+(alive+1)+' &nbsp; ☠ '+kills+'<br>🌀 '+(sc.r|0)+' m';fl=Math.max(0,fl-dt);$('fl').style.opacity=Math.min(1,fl*2.5);if(hm>0&&(hm-=dt)<=0)$('ch').style.transform='';mini()}
+$('top').innerHTML=multiplayerPlayerId?'👥 '+(humans||1)+' humanos · ☠ '+kills+'<br>🤖 '+alive+' bots compartidos · 🌀 '+(sc.r|0)+' m':'👥 '+(alive+1)+' &nbsp; ☠ '+kills+'<br>🌀 '+(sc.r|0)+' m';fl=Math.max(0,fl-dt);$('fl').style.opacity=Math.min(1,fl*2.5);if(hm>0&&(hm-=dt)<=0)$('ch').style.transform='';mini()}
 /* input + fullscreen */
 async function enterFullscreen(){
   const root=document.documentElement;
@@ -519,7 +619,8 @@ document.addEventListener('fullscreenchange',()=>{
 });
 function beginLocalMatch(online=Boolean(multiplayerPlayerId)){
   enterFullscreen();
-  medkits=0;shieldCells=0;run=1;$('ov').style.display='none';
+  if(online)syncInventory(resumePlayer?.inventory);else{medkits=0;shieldCells=0}
+  run=1;$('ov').style.display='none';
   ac=ac||new(window.AudioContext||window.webkitAudioContext)();
   if(ac.state==='suspended')ac.resume();
   sr(45);
@@ -731,7 +832,7 @@ DR.b.set(side.x*rad-cross.x*offset,116+R()*18,side.z*rad-cross.z*offset);
 DR.duration=10;DR.t=0;DR.on=1;plane.position.copy(DR.a);plane.visible=true;
 }
 pl.air='plane';pl.inv=15;pl.m.visible=false;pl.p.copy(plane.position);DR.vx=DR.vz=0;DR.turn=0;loopSnd();
-bots.forEach((b,i)=>{b.land=b.p.clone();b.air=1;b.jt=1+R()*7;b.m.visible=false;b.ch=b.ch||mkChute([0xd23b3b,0x7a3bd2,0x1f9a6b][i%3])})}
+if(!multiplayerPlayerId)bots.forEach((b,i)=>{b.land=b.p.clone();b.air=1;b.jt=1+R()*7;b.m.visible=false;b.ch=b.ch||mkChute([0xd23b3b,0x7a3bd2,0x1f9a6b][i%3])})}
 function botDrop(b,dt){if(b.dead){b.air=0;b.ch.visible=false;return false}if(DR.t<b.jt){return true}if(!b.m.visible){b.m.visible=true;b.p.copy(plane.position);b.p.y-=4}const dx=b.land.x-b.p.x,dz=b.land.z-b.p.z,d=Math.hypot(dx,dz),g=H(b.land.x,b.land.z),alt=b.p.y-g,open=alt<45;const st_=Math.min(d,dt*Math.max(14,d/Math.max(1,alt/(open?10:30))));if(d>.1){b.p.x+=dx/d*st_;b.p.z+=dz/d*st_;b.m.rotation.y=Math.atan2(dx,dz)}b.p.y-=dt*(open?10:30);chuteStep(b.ch,b.m,open,dt);
 if(b.p.y<=H(b.p.x,b.p.z)){b.p.y=H(b.p.x,b.p.z);b.air=0;b.ch.visible=false;b.m.rotation.set(0,b.m.rotation.y,0);if(b.m.userData.c)b.m.userData.land=.45}return true}
 function airStep(dt){const p=pl.p,s=Math.sin(pl.yaw),c=Math.cos(pl.yaw);
@@ -758,7 +859,15 @@ info.style.display=pl.air?'block':'none';if(pl.air)info.textContent='ALT '+Math.
 let last=performance.now(),lastNetworkSync=0;const mt=document.createElement('pre');mt.style.cssText='position:fixed;left:8px;top:40%;margin:0;padding:6px;font:11px monospace;color:#fff;background:#0009;z-index:99;pointer-events:none;display:none';document.body.appendChild(mt);let fr=[],cpu=0,low=999,load=0;
 function meter(n,d,c){mt.style.display=S.hud?'block':'none';if(!load)load=n;if(!S.hud||!run||S.paused){fr=[];cpu=0;return}fr.push(d);cpu+=c;const t=fr.reduce((a,b)=>a+b,0);if(t<1000)return;low=Math.min(low,1000/Math.max(...fr));const i=ren.info,m=performance.memory;mt.textContent='FPS medio '+(fr.length*1000/t).toFixed(1)+'\nFPS mínimo '+low.toFixed(1)+'\nCPU render '+(cpu/fr.length).toFixed(1)+' ms\nDraw calls '+i.render.calls+'\nTriángulos '+i.render.triangles+'\nGeom/Tex '+i.memory.geometries+'/'+i.memory.textures+'\nMemoria JS '+(m?(m.usedJSHeapSize/1048576).toFixed(0)+' MB':'n/d')+'\nCarga '+(load/1000).toFixed(1)+' s';fr=[];cpu=0}
 function loop(n){requestAnimationFrame(loop);const real=n-last;const dt=Math.max(0,Math.min(.05,(n-last)/1000));last=n;wn.offset.x+=dt*.006;wn.offset.y+=dt*.003;
-if(run&&!S.paused){if(!pl.air)time+=dt;if(Math.hypot(pl.p.x-gx,pl.p.z-gz)>7)grass(pl.p.x,pl.p.z);if(pl.inv>0)pl.inv-=dt;if(pl.alive){if(!pl.air)pstep(dt)}else dstep(dt);bots.forEach(b=>{if(!(b.air&&botDrop(b,dt)))botStep(b,dt)});step(dt);lootStep(dt);if(pl.alive)follow(dt);storm();hud(dt)}else if(!run&&($('ov').style.display!=='flex'||!time)){const a=n*.00007;cam.position.set(Math.cos(a)*170,60,Math.sin(a)*170);cam.lookAt(0,4,0)}
+if(run&&!S.paused){if(!pl.air||multiplayerPlayerId)time+=dt;if(Math.hypot(pl.p.x-gx,pl.p.z-gz)>7)grass(pl.p.x,pl.p.z);if(pl.inv>0)pl.inv-=dt;if(pl.alive){if(!pl.air)pstep(dt)}else dstep(dt);
+if(multiplayerPlayerId){bots.forEach(b=>{if(b.serverEliminated){b.m.rotation.x=Math.min(1.5,b.dead*5);if(b.dead>4)b.m.visible=false;return}if(b.target)b.p.lerp(b.target,1-Math.exp(-14*dt));if(b.ch)chuteStep(b.ch,b.m,b.serverAirState==='chute',dt);
+const target=b.serverTarget&&humanPlayers.get(b.serverTarget),targetPosition=target?.snapshot.position;
+const pitch=targetPosition?Math.atan2(targetPosition.y+1.2-(b.p.y+1.5),Math.max(1,Math.hypot(targetPosition.x-b.p.x,targetPosition.z-b.p.z))):0;
+const air=b.serverAirState==='dive'?'dive':b.serverAirState==='chute'?'chute':null;
+anim(b.m,dt,{air,vy:0,turn:0,crouch:0,aim:b.see&&air===null,pitch,reload:false,swap:0,kick:b.serverFiring?1:0,step:false});
+})}
+else bots.forEach(b=>{if(!(b.air&&botDrop(b,dt)))botStep(b,dt)});
+step(dt);lootStep(dt);if(pl.alive)follow(dt);storm();hud(dt)}else if(!run&&($('ov').style.display!=='flex'||!time)){const a=n*.00007;cam.position.set(Math.cos(a)*170,60,Math.sin(a)*170);cam.lookAt(0,4,0)}
 if(matchStarted&&run&&pl.alive&&serverSpawned&&!S.paused&&n-lastNetworkSync>=50&&multiplayerSocket){
  lastNetworkSync=n;
  multiplayerSocket.emit('player:move',{position:{x:pl.p.x,y:pl.p.y,z:pl.p.z},rotation:{x:pl.pitch,y:pl.yaw,z:0},movement:{forward:!!(k.KeyW||joy.y>.2),backward:!!k.KeyS,left:!!k.KeyA,right:!!k.KeyD,crouch:!!pl.crouch},sequence:multiplayerSequence++},()=>{});

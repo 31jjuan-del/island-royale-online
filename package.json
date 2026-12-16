@@ -1,6 +1,6 @@
 {
   "name": "island-royale-online",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Multiplayer backend and browser adapter for Island Royale",
   "main": "dist/server/index.js",

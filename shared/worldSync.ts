@@ -1,5 +1,15 @@
 import type { AircraftRoute, StormSnapshot, Vector3 } from "./types.js";
 
+export type ChestSpawn = {
+  id: string;
+  position: Vector3;
+  rotation: number;
+};
+
+function createWorldRandom(seed: number, domain: number): () => number {
+  return createSeededRandom((seed ^ domain) >>> 0);
+}
+
 export function createSeededRandom(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -9,6 +19,45 @@ export function createSeededRandom(seed: number): () => number {
     value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
     return ((value ^ (value >>> 14)) >>> 0) / 0x1_0000_0000;
   };
+}
+
+export function createBotLandPositions(seed: number, count = 14): Vector3[] {
+  const random = createWorldRandom(seed, 0x0b07_2024);
+  const positions: Vector3[] = [];
+  for (let index = 0; index < count; index += 1) {
+    let position: Vector3 | undefined;
+    for (let attempt = 0; attempt < 20_000; attempt += 1) {
+      const x = (random() - 0.5) * 320;
+      const z = (random() - 0.5) * 320;
+      const y = terrainHeight(x, z);
+      if (y >= 3) {
+        position = { x, y, z };
+        break;
+      }
+    }
+    if (!position) throw new Error("Unable to generate a valid bot landing position");
+    positions.push(position);
+  }
+  return positions;
+}
+
+export function createChestSpawns(seed: number, count = 22): ChestSpawn[] {
+  const random = createWorldRandom(seed, 0x10ad_2024);
+  const chests: ChestSpawn[] = [];
+  for (let attempt = 0; chests.length < count && attempt < count * 20_000; attempt += 1) {
+    const x = (random() - 0.5) * 340;
+    const z = (random() - 0.5) * 340;
+    const y = terrainHeight(x, z);
+    if (y <= 2.5) continue;
+    const index = chests.length;
+    chests.push({
+      id: `chest-${index + 1}`,
+      position: { x, y, z },
+      rotation: random() * Math.PI * 2
+    });
+  }
+  if (chests.length !== count) throw new Error("Unable to generate the configured chests");
+  return chests;
 }
 
 function smoothstep(value: number, lower: number, upper: number): number {

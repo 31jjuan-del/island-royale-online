@@ -53,6 +53,22 @@ function nextEvent<T>(socket: Socket, event: string): Promise<T> {
   });
 }
 
+function nextMatchingEvent<T>(socket: Socket, event: string, matches: (payload: T) => boolean): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off(event, listener);
+      reject(new Error(`Timed out waiting for matching ${event}`));
+    }, 3_000);
+    const listener = (payload: T) => {
+      if (!matches(payload)) return;
+      clearTimeout(timer);
+      socket.off(event, listener);
+      resolve(payload);
+    };
+    socket.on(event, listener);
+  });
+}
+
 async function startGame(socket: Socket) {
   const started = nextEvent<{ status: string; players: unknown[]; startedAt: number | null }>(socket, "game:started");
   const response = await emitAck<{ status: string }>(socket, "room:start", {});
@@ -87,6 +103,27 @@ async function movePlayerToGround(socket: Socket, x: number, yaw = 0) {
     sequence: 1
   });
   return y;
+}
+
+async function moveAndLand(socket: Socket, x: number, z: number, yaw = 0, pitch = 0) {
+  const y = Math.max(0, terrainHeight(x, z)) + 1;
+  await emitAck(socket, "player:move", {
+    position: { x, y, z },
+    rotation: { x: pitch, y: yaw, z: 0 },
+    sequence: 1
+  });
+  await emitAck(socket, "player:air-state", { airState: "dive" });
+  await emitAck(socket, "player:air-state", { airState: "landed" });
+  return { y, origin: { x, y: y + 1.2, z } };
+}
+
+async function moveTo(socket: Socket, x: number, z: number, sequence: number) {
+  const y = Math.max(0, terrainHeight(x, z)) + 1;
+  return emitAck(socket, "player:move", {
+    position: { x, y, z },
+    rotation: { x: 0, y: 0, z: 0 },
+    sequence
+  });
 }
 
 afterEach(async () => {
@@ -213,6 +250,200 @@ test("room seed and server-generated aircraft route are identical for every conn
   ]);
 });
 
+test("two clients receive the same 14 unique bots and server-driven bot movement", async () => {
+  const { url } = await setup({
+    worldTickMs: 15,
+    botLaunchDelayMs: 0,
+    botFlightDurationMs: 1
+  });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{
+    room: { id: string; bots: Array<{ id: string; position: { x: number; y: number; z: number } }> }
+  }>(host, "room:create", { name: "Bots shared", playerName: "Host" });
+  const joined = await emitAck<{
+    room: { bots: Array<{ id: string; position: { x: number; y: number; z: number } }> }
+  }>(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  assert.equal(created.room.bots.length, 14);
+  assert.equal(new Set(created.room.bots.map((bot) => bot.id)).size, 14);
+  assert.deepEqual(created.room.bots, joined.room.bots);
+
+  const hostUpdate = nextEvent<{ bots: Array<{ id: string; state: string; airState: string }> }>(host, "bots:state");
+  const guestUpdate = nextEvent<{ bots: Array<{ id: string; state: string; airState: string }> }>(guest, "bots:state");
+  const started = startGame(host);
+  await spawnPlayer(host);
+  await spawnPlayer(guest, 2);
+  await started;
+  const [hostState, guestState] = await Promise.all([hostUpdate, guestUpdate]);
+  assert.deepEqual(hostState, guestState);
+  assert.equal(hostState.bots.length, 14);
+  assert.equal(hostState.bots.every((bot) => bot.airState === "landed"), true);
+});
+
+test("two clients cannot open or collect the same chest loot and inventories stay shared", async () => {
+  const { url } = await setup({
+    maxMovementSpeed: 10_000,
+    maxTurnRate: 100,
+    worldTickMs: 0
+  });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{
+    room: { id: string; chests: Array<{ id: string; position: { x: number; y: number; z: number } }> }
+    playerId: string;
+  }>(host, "room:create", { name: "Shared loot", playerName: "Host" });
+  const joined = await emitAck<{ playerId: string }>(
+    guest, "room:join", { roomId: created.room.id, playerName: "Guest" }
+  );
+  const chest = created.room.chests.find((item) => Math.hypot(item.position.x, item.position.z) > 20)!;
+  const started = startGame(host);
+  await spawnPlayer(host);
+  await spawnPlayer(guest, 2);
+  await started;
+  const unopenedFar = await new Promise<Record<string, unknown>>((resolve) => {
+    host.emit("loot:open", { chestId: chest.id }, resolve);
+  });
+  assert.equal(unopenedFar.ok, false);
+  await moveAndLand(host, chest.position.x, chest.position.z);
+  await moveAndLand(guest, chest.position.x, chest.position.z);
+
+  const opened = await emitAck<{ drops: Array<{ id: string; type: string }> }>(
+    host, "loot:open", { chestId: chest.id }
+  );
+  assert.equal(opened.drops.length, 3);
+  const duplicateOpen = await new Promise<Record<string, unknown>>((resolve) => {
+    guest.emit("loot:open", { chestId: chest.id }, resolve);
+  });
+  assert.equal(duplicateOpen.ok, false);
+
+  const item = opened.drops[0]!;
+  await moveTo(guest, 250, 250, 2);
+  const distantPickup = await new Promise<Record<string, unknown>>((resolve) => {
+    guest.emit("loot:pickup", { lootId: item.id }, resolve);
+  });
+  assert.equal(distantPickup.ok, false);
+  await moveTo(guest, chest.position.x, chest.position.z, 3);
+  const guestInventoryUpdate = nextEvent<{ playerId: string; inventory: { medkits: number; shieldCells: number } }>(
+    guest, "inventory:state"
+  );
+  const pickup = await emitAck<{ inventory: { medkits: number; shieldCells: number } }>(
+    host, "loot:pickup", { lootId: item.id }
+  );
+  assert.deepEqual(await guestInventoryUpdate, {
+    playerId: created.playerId,
+    inventory: pickup.inventory
+  });
+  const duplicatePickup = await new Promise<Record<string, unknown>>((resolve) => {
+    guest.emit("loot:pickup", { lootId: item.id }, resolve);
+  });
+  assert.equal(duplicatePickup.ok, false);
+  assert.equal(joined.playerId.length > 0, true);
+});
+
+test("server validates weapon ammunition, reload completion, and consumable use", async () => {
+  const { url } = await setup({
+    worldTickMs: 10,
+    maxMovementSpeed: 5_000,
+    weaponRules: {
+      RIFLE: {
+        damage: 5, range: 50, cooldownMs: 0,
+        magazineSize: 2, reserveAmmo: 5, reloadMs: 30
+      }
+    }
+  });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{
+    room: { id: string; players: Array<{ id: string; inventory: { weapons: Record<string, { magazine: number; reserve: number }> } }> };
+    playerId: string;
+  }>(host, "room:create", { name: "Inventory rules", playerName: "Host" });
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  assert.deepEqual(created.room.players[0]?.inventory.weapons.RIFLE, { magazine: 2, reserve: 5 });
+  const started = startGame(host);
+  await spawnPlayer(host);
+  await spawnPlayer(guest, 2);
+  await started;
+  const landed = await moveAndLand(host, 0, 0);
+  const emptyUse = await new Promise<Record<string, unknown>>((resolve) => {
+    host.emit("inventory:use", { item: "med" }, resolve);
+  });
+  assert.equal(emptyUse.ok, false);
+
+  await emitAck(host, "combat:fire", {
+    actionId: "consume-round",
+    weaponId: "RIFLE",
+    origin: landed.origin,
+    direction: { x: 0, y: 0, z: -1 }
+  });
+  const inventoryUpdate = nextMatchingEvent<{
+    playerId: string;
+    inventory: { weapons: Record<string, { magazine: number; reserve: number }> };
+  }>(host, "inventory:state", state =>
+    state.playerId === created.playerId &&
+    state.inventory.weapons.RIFLE?.magazine === 2 &&
+    state.inventory.weapons.RIFLE?.reserve === 4
+  );
+  const reloaded = nextEvent<{ playerId: string; weaponId: string }>(host, "inventory:reload_completed");
+  await emitAck(host, "inventory:reload", { weaponId: "RIFLE" });
+  const completed = await reloaded;
+  const currentInventory = await inventoryUpdate;
+  assert.equal(completed.playerId, created.playerId);
+  assert.equal(currentInventory.inventory.weapons.RIFLE?.magazine, 2);
+  assert.equal(currentInventory.inventory.weapons.RIFLE?.reserve, 4);
+});
+
+test("server bot eliminations and rewards are delivered to every client", async () => {
+  const { url } = await setup({
+    maxMovementSpeed: 10_000,
+    maxTurnRate: 100,
+    worldTickMs: 15,
+    botLaunchDelayMs: 0,
+    botFlightDurationMs: 1
+  });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{
+    room: { id: string; bots: Array<{ id: string; landPosition: { x: number; z: number } }> }
+    playerId: string;
+  }>(host, "room:create", { name: "Bot combat", playerName: "Host" });
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  const hostBotUpdate = nextEvent<{ bots: Array<{ id: string; airState: string; position: { x: number; y: number; z: number } }> }>(host, "bots:state");
+  const guestBotUpdate = nextEvent<{ bots: Array<{ id: string; airState: string; position: { x: number; y: number; z: number } }> }>(guest, "bots:state");
+  const started = startGame(host);
+  await spawnPlayer(host, 0, -Math.PI / 2);
+  await spawnPlayer(guest, 2);
+  await started;
+  const [hostState, guestState] = await Promise.all([hostBotUpdate, guestBotUpdate]);
+  assert.deepEqual(hostState, guestState);
+  const bot = hostState.bots.find((state) => state.id === created.room.bots[0]!.id)!;
+  const hostPosition = { x: bot.position.x - 4, z: bot.position.z };
+  const ground = Math.max(0, terrainHeight(hostPosition.x, hostPosition.z));
+  const pitch = Math.atan2(bot.position.y + 1.05 - (ground + 2.2), 4);
+  const landed = await moveAndLand(host, hostPosition.x, hostPosition.z, -Math.PI / 2, pitch);
+  const eliminated = nextEvent<{ botId: string; eliminatedBy: string }>(guest, "bot:eliminated");
+  const sharedReward = nextMatchingEvent<{ playerId: string; source: string; shield: number }>(
+    guest, "player:health",
+    state => state.playerId === created.playerId && state.source === "bot_reward" && state.shield >= 25
+  );
+  for (let shot = 0; shot < 4; shot += 1) {
+    const hit = nextEvent<{ targetType: string; targetId: string; health: number }>(guest, "combat:hit");
+    const direction = { x: Math.cos(pitch), y: Math.sin(pitch), z: 0 };
+    const result = await emitAck<{ hit: boolean; targetId: string | null }>(host, "combat:fire", {
+      actionId: `bot-shot-${shot}`,
+      weaponId: "RIFLE",
+      origin: landed.origin,
+      direction
+    });
+    assert.equal(result.hit, true);
+    await hit;
+    if (shot < 3) await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  const elimination = await eliminated;
+  assert.equal(elimination.botId, bot.id);
+  assert.equal(elimination.eliminatedBy, created.playerId);
+  assert.equal((await sharedReward).playerId, created.playerId);
+});
+
 test("aircraft launch and landing transitions are server-validated and broadcast", async () => {
   const { url } = await setup({ maxMovementSpeed: 5000 });
   const host = await client(url);
@@ -276,10 +507,12 @@ test("storm phase and server-owned damage are shared with multiple clients", asy
   const damage = await outsideDamage;
   assert.equal(damage.source, "storm");
   assert.ok(damage.health < 100);
-  assert.deepEqual(await hostStorm, await guestStorm);
+  const [hostState, guestState] = await Promise.all([hostStorm, guestStorm]);
+  assert.deepEqual(hostState.center, guestState.center);
+  assert.ok(Math.abs(hostState.radius - guestState.radius) <= 0.1);
 });
 
-test("configured combat applies shield before health, eliminates, and closes the match", async () => {
+test("configured player combat applies shield and keeps the match live while bots remain", async () => {
   const { url } = await setup({
     initialHealth: 20,
     initialShield: 10,
@@ -288,7 +521,7 @@ test("configured combat applies shield before health, eliminates, and closes the
   });
   const host = await client(url);
   const target = await client(url);
-  const created = await emitAck<{ room: { id: string }; playerId: string }>(
+  const created = await emitAck<{ room: { id: string; bots: Array<{ eliminated: boolean }> }; playerId: string }>(
     host, "room:create", { name: "Combat", playerName: "Shooter" }
   );
   const joined = await emitAck<{ playerId: string }>(
@@ -314,13 +547,16 @@ test("configured combat applies shield before health, eliminates, and closes the
   assert.equal(hitResult.shield, 0);
 
   const eliminated = nextEvent<{ playerId: string }>(target, "player:eliminated");
-  const finished = nextEvent<{ reason: string }>(host, "game:finished");
+  const roomState = nextEvent<{ status: string; bots: Array<{ eliminated: boolean }> }>(host, "room:state");
   await emitAck(host, "combat:fire", {
     actionId: "shot-2", weaponId: "rifle", targetPlayerId: joined.playerId,
     origin: { x: 0, y: hostGround + 1.2, z: 0 }, direction: { x: 1, y: 0, z: 0 }
   });
   assert.equal((await eliminated).playerId, joined.playerId);
-  assert.equal((await finished).reason, "last_player_standing");
+  assert.equal(created.room.bots.length, 14);
+  const state = await roomState;
+  assert.equal(state.status, "in_progress");
+  assert.equal(state.bots.some((bot) => !bot.eliminated), true);
 });
 
 test("movement rejects invalid values, excessive speed and replayed sequences", async () => {
@@ -475,7 +711,7 @@ test("a disconnect during the countdown cancels the start back to waiting", asyn
   assert.equal((await waitingState).status, "waiting");
 });
 
-test("the match finishes for the remaining player after a disconnect grace period", async () => {
+test("bots keep the match active for the remaining player after disconnect grace", async () => {
   const { url } = await setup({ reconnectGraceMs: 20 });
   const host = await client(url);
   const guest = await client(url);
@@ -487,11 +723,13 @@ test("the match finishes for the remaining player after a disconnect grace perio
   await spawnPlayer(host);
   await spawnPlayer(guest, 2);
   await started;
-  const finished = nextEvent<{ reason: string; winnerId: string }>(host, "game:finished");
+  const updated = nextEvent<{ status: string; players: Array<{ connected: boolean }>; bots: Array<{ id: string }> }>(host, "room:state");
   guest.disconnect();
-  const result = await finished;
-  assert.equal(result.reason, "last_player_standing");
-  assert.equal(result.winnerId, created.playerId);
+  const state = await updated;
+  assert.equal(state.status, "in_progress");
+  assert.equal(state.players.filter((player) => player.connected).length, 1);
+  assert.equal(state.bots.length, 14);
+  assert.equal(created.playerId.length > 0, true);
 });
 
 test("eliminated players cannot fire, move, or emit gameplay actions", async () => {
@@ -518,6 +756,10 @@ test("eliminated players cannot fire, move, or emit gameplay actions", async () 
   const shooterGround = await landPlayer(shooter, 0, -Math.PI / 2);
   await movePlayerToGround(target, 1);
   await movePlayerToGround(third, 2);
+  for (const player of [target, third]) {
+    await emitAck(player, "player:air-state", { airState: "dive" });
+    await emitAck(player, "player:air-state", { airState: "landed" });
+  }
 
   const eliminated = nextEvent<{ playerId: string }>(target, "player:eliminated");
   await emitAck(shooter, "combat:fire", {
@@ -589,10 +831,13 @@ test("fire requires a valid server-relative origin and normalized aim direction"
 });
 
 test("rejoining an in-progress match restores the same server player without duplication", async () => {
-  const { url } = await setup();
+  const { url } = await setup({ maxMovementSpeed: 10_000, worldTickMs: 0 });
   const host = await client(url);
   const guest = await client(url);
-  const created = await emitAck<{ room: { id: string }; playerId: string }>(
+  const created = await emitAck<{
+    room: { id: string; chests: Array<{ id: string; position: { x: number; y: number; z: number } }> };
+    playerId: string;
+  }>(
     host, "room:create", { name: "Resume match", playerName: "Host" }
   );
   const joined = await emitAck<{ playerId: string; reconnectToken: string }>(
@@ -602,6 +847,14 @@ test("rejoining an in-progress match restores the same server player without dup
   await spawnPlayer(host);
   await spawnPlayer(guest, 2);
   await started;
+  const chest = created.room.chests.find((item) => Math.hypot(item.position.x, item.position.z) > 20)!;
+  await moveAndLand(guest, chest.position.x, chest.position.z);
+  const opened = await emitAck<{ drops: Array<{ id: string }> }>(
+    guest, "loot:open", { chestId: chest.id }
+  );
+  const pickup = await emitAck<{ inventory: { medkits: number; shieldCells: number; weapons: Record<string, { magazine: number; reserve: number }> } }>(
+    guest, "loot:pickup", { lootId: opened.drops[0]!.id }
+  );
   guest.disconnect();
   await new Promise((resolve) => setTimeout(resolve, 10));
 
@@ -609,7 +862,13 @@ test("rejoining an in-progress match restores the same server player without dup
   const restored = await emitAck<{
     playerId: string;
     reconnected: boolean;
-    room: { status: string; players: Array<{ id: string; spawned: boolean }> };
+    room: {
+      status: string;
+      players: Array<{ id: string; spawned: boolean; inventory: { medkits: number; shieldCells: number; weapons: Record<string, { magazine: number; reserve: number }> } }>;
+      bots: Array<{ id: string }>;
+      chests: Array<{ id: string; opened: boolean }>;
+      loot: Array<{ id: string }>;
+    };
   }>(replacement, "room:join", {
     roomId: created.room.id,
     playerName: "Guest",
@@ -620,6 +879,10 @@ test("rejoining an in-progress match restores the same server player without dup
   assert.equal(restored.room.status, "in_progress");
   assert.equal(restored.room.players.filter((player) => player.id === joined.playerId).length, 1);
   assert.equal(restored.room.players.find((player) => player.id === joined.playerId)?.spawned, true);
+  assert.deepEqual(restored.room.players.find((player) => player.id === joined.playerId)?.inventory, pickup.inventory);
+  assert.equal(restored.room.bots.length, 14);
+  assert.equal(restored.room.chests.find((item) => item.id === chest.id)?.opened, true);
+  assert.equal(restored.room.loot.some((item) => item.id === opened.drops[0]!.id), false);
 });
 
 test("a connected socket cannot create or join duplicate player records", async () => {

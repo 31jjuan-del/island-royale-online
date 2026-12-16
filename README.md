@@ -62,16 +62,20 @@ Requests accept an acknowledgement callback returning `{ ok: true, ... }` or
 | `player:move` | `{ position, rotation, movement?, sequence }` after server spawn |
 | `player:air-state` | `{ airState: "dive" \| "chute" \| "landed" }`; validates flight phases and landing height |
 | `player:action` | `{ actionId, action, payload? }` (allowlisted action names) |
-| `combat:fire` | `{ actionId, weaponId, targetPlayerId, origin, direction }` |
+| `combat:fire` | `{ actionId, weaponId, origin, direction }`; server ray-tests players and bots and consumes magazine ammo |
+| `loot:open` / `loot:pickup` | Server validates chest/item availability and player distance |
+| `inventory:select-weapon` / `inventory:reload` / `inventory:use` | Server-owned weapon, ammunition, reload and consumable state |
 
 Movement and actions broadcast as `player:updated` and `player:action`.
 Lifecycle and combat events include `room:state`, `game:starting`,
 `game:started`, `game:start_cancelled`, `game:finished`, `player:spawned`,
 `player:air-state`, `storm:state`, `player:health`, `combat:hit`, and
 `player:eliminated`. Room snapshots include `worldSeed`, `aircraftRoute`,
-`startedAt`, and the current storm state. Repeated action IDs are not applied
-twice. Socket.IO player IDs and reconnect tokens are server-issued; the token
-is a bearer secret and must not be shared.
+`startedAt`, storm, 14 bots, chests, remaining loot, and player inventories.
+Bots update through `bots:state`; loot/inventory changes use `loot:state`,
+`loot:opened`, and `inventory:state`. Repeated combat action IDs are not
+applied twice. Socket.IO player IDs and reconnect tokens are server-issued;
+the token is a bearer secret and must not be shared.
 
 ## Browser multiplayer integration
 
@@ -86,7 +90,12 @@ Storm timing, radius, and damage are server-owned. Players register their
 flight spawn with `player:spawn`, then send movement at 20 Hz. Reconnect
 credentials are held in `sessionStorage` for the lifetime of the browser tab
 and the main client reclaims its existing player record instead of creating a
-duplicate. JUGAR SOLO retains the original local bot match.
+duplicate. Multiplayer rooms simulate exactly 14 bots on the server and send
+their shared flight, movement, behavior, health, and elimination snapshots;
+the browser reuses the original bot models and parachute/character animations
+as presentation only. Seeded server chests, their drops, pickups, player
+weapon magazines/reserves, reload completion, and consumables are authoritative.
+JUGAR SOLO retains the original local bot and loot simulation.
 
 `client/islandRoyaleMultiplayer.js` remains available as a standalone adapter:
 
@@ -129,10 +138,11 @@ WEAPON_RULES_JSON={"example-weapon":{"damage":25,"range":500,"cooldownMs":250}}
 
 Weapon rules use the original client IDs (`RIFLE`, `PISTOLA`) as defaults and
 can be overridden. The server applies damage, shield absorption, elimination,
-and last-player-standing termination. It checks shooter/target status,
-cooldown, range, an aim cone, and that the supplied shot origin is close to the
-last server-known player position. It cannot authoritatively verify line of
-sight, projectile travel, hitboxes, or collision with the generated world.
+and last-player-standing termination. It checks shooter status, selected
+weapon, server-owned ammunition/cooldown, shot origin, normalized aim, range,
+and server-side intersections with human/bot hit volumes. It still cannot
+authoritatively verify line of sight, projectile travel, or collision with
+generated buildings, trees, and rocks.
 
 Movement validates finite bounded coordinates, monotonic sequences, and a
 configurable generic speed bound. Tune `maxMovementSpeed` in the server
@@ -157,9 +167,21 @@ with `npm start`, and uses `/api/health` for health checks.
 
 - Room state is in-memory and is lost on server restart; cross-instance
   matchmaking requires a shared store before horizontal scaling.
-- Bot AI, bot health/eliminations, loot/chests, and inventory remain local
-  simulations; the seed synchronizes their initial generated placements only.
-  Their subsequent state is not shared or server-authoritative.
+- Bot AI is one server simulation per room and selects the nearest eligible
+  landed human. It preserves the original 14-bot patrol/chase/attack, storm
+  damage, aircraft drop, parachute, health, and reward flow, but cannot use the
+  original client-only `block`/`exposed` raycasts. Bot sight/aim can therefore
+  differ from the original and a bot may shoot through scenery.
+- Multiplayer chest positions use a server-seeded stream and converge in every
+  client snapshot; opening, each unique drop, pickup distance, ammo, reload,
+  weapon selection, and consumable effects are server-owned. The original game
+  has no ground weapon drops: both configured starting weapons remain in the
+  inventory and ammo pickups feed them. JUGAR SOLO keeps the original
+  client-generated loot.
+- Player shots and bot shots are validated against server-known entity
+  positions, but the server still lacks the exact generated obstacle geometry.
+  Hitscan line of sight through buildings, rocks, or trees is not authoritative
+  and remains a known fairness limitation.
 - The server owns storm radius/timing and storm damage, and owns the aircraft
   route/timeline and player air-phase transitions. Player flight physics still
   runs on the client and is bounded by the existing movement validator.
@@ -169,3 +191,14 @@ with `npm start`, and uses `/api/health` for health checks.
 - Session storage is tab-scoped and JavaScript-readable, not an HttpOnly secret
   store. Reconnection is supported within the grace window; long-term account
   authentication is not implemented.
+
+## Bots & Loot 0.4.0 integration constraints
+
+The original browser AI is coupled to a single local `pl` player, local
+Three.js obstacle raycasts (`block`/`exposed`), and client-side random draws.
+The same inline script owns the original bot models/animations, weapon input,
+and solo loot flow. 0.4.0 separates the multiplayer room state and AI into the
+server while reusing those models and solo functions for rendering/local play.
+The client-only obstacle raycasts have not been ported: server-side entity
+damage works, but exact original visibility and occlusion cannot be preserved
+until the generated collision geometry is extracted and shared.

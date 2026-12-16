@@ -8,13 +8,20 @@ import type {
   PlayerSnapshot,
   RoomSnapshot,
   RoomStatus,
+  BotSnapshot,
+  ChestSnapshot,
+  InventorySnapshot,
+  LootSnapshot,
   AirState,
   Rotation3,
   Vector3,
   WeaponRule
 } from "../shared/types.js";
 import {
+  createBotLandPositions,
+  createChestSpawns,
   createAircraftRoute,
+  createSeededRandom,
   createStormSnapshot,
   terrainHeight
 } from "../shared/worldSync.js";
@@ -27,6 +34,16 @@ type Player = PlayerSnapshot & {
   spawned: boolean;
   recentActions: Set<string>;
   lastShotAt: Map<string, number>;
+  inventory: InventorySnapshot;
+  reloadEndsAt?: number;
+};
+
+type Bot = BotSnapshot & {
+  launchDelayMs: number;
+  flightDurationMs: number;
+  patrolTarget: Vector3;
+  nextPatrolAt: number;
+  nextShotAt: number;
 };
 
 type Room = {
@@ -38,6 +55,11 @@ type Room = {
   maxPlayers: number;
   hostPlayerId: string;
   players: Map<string, Player>;
+  bots: Bot[];
+  chests: Map<string, ChestSnapshot>;
+  loot: Map<string, LootSnapshot>;
+  worldRandom: () => number;
+  nextLootId: number;
   createdAt: string;
   worldSeed: number;
   aircraftRoute: ReturnType<typeof createAircraftRoute>;
@@ -62,6 +84,8 @@ export type GameServerOptions = {
   stormStartDelayMs?: number;
   initialStormRadius?: number;
   aircraftDurationMs?: number;
+  botLaunchDelayMs?: number;
+  botFlightDurationMs?: number;
   now?: () => number;
 };
 
@@ -117,7 +141,32 @@ function safeEqual(left: string, right: string): boolean {
 
 function publicPlayer(player: Player): PlayerSnapshot {
   const { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, airState, lastSequence } = player;
-  return { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, airState, lastSequence };
+  return {
+    id, name, connected, position: { ...position }, rotation: { ...rotation },
+    movement: { ...movement }, health, shield, eliminated, spawned, airState,
+    lastSequence, inventory: cloneInventory(player.inventory)
+  };
+}
+
+function cloneInventory(inventory: InventorySnapshot): InventorySnapshot {
+  return {
+    weapons: Object.fromEntries(
+      Object.entries(inventory.weapons).map(([id, weapon]) => [id, { ...weapon }])
+    ),
+    selectedWeaponId: inventory.selectedWeaponId,
+    medkits: inventory.medkits,
+    shieldCells: inventory.shieldCells
+  };
+}
+
+function publicBot(bot: Bot): BotSnapshot {
+  const { id, position, rotation, landPosition, health, maxHealth, eliminated, state,
+    airState, visible, targetPlayerId, movement, eliminatedAt } = bot;
+  return {
+    id, position: { ...position }, rotation: { ...rotation }, landPosition: { ...landPosition },
+    health, maxHealth, eliminated, state, airState, visible, targetPlayerId,
+    movement: { ...movement }, eliminatedAt
+  };
 }
 
 function snapshot(
@@ -145,7 +194,14 @@ function snapshot(
       room.aircraftRoute.durationMs,
       stormStartDelayMs,
       initialStormRadius
-    )
+    ),
+    bots: room.bots.map(publicBot),
+    chests: [...room.chests.values()].map((chest) => ({
+      ...chest, position: { ...chest.position }
+    })),
+    loot: [...room.loot.values()].map((item) => ({
+      ...item, position: { ...item.position }
+    }))
   };
 }
 
@@ -164,7 +220,10 @@ export function createGameServer(options: GameServerOptions = {}) {
   const initialStormRadius = options.initialStormRadius ?? 235;
   const aircraftDurationMs = options.aircraftDurationMs ?? 10_000;
   const now = options.now ?? Date.now;
-  const weaponRules = options.weaponRules ?? {};
+  const weaponRules = options.weaponRules ?? {
+    RIFLE: { damage: 25, range: 90, cooldownMs: 110, headshotDamage: 60, magazineSize: 30, reserveAmmo: 90, reloadMs: 1_600 },
+    PISTOLA: { damage: 34, range: 48, cooldownMs: 280, headshotDamage: 80, magazineSize: 12, reserveAmmo: 48, reloadMs: 1_100 }
+  };
   const app = express();
   const httpServer: HttpServer = createServer(app);
   const io = new Server(httpServer, {
@@ -179,6 +238,20 @@ export function createGameServer(options: GameServerOptions = {}) {
   worldTimer?.unref();
   const appOrigin = options.allowedOrigin ?? "*";
   const projectRoot = process.cwd();
+
+  function createInventory(): InventorySnapshot {
+    const weapons = Object.fromEntries(Object.entries(weaponRules).map(([id, rule]) => [
+      id,
+      {
+        magazine: rule.magazineSize ?? (id === "PISTOLA" ? 12 : 30),
+        reserve: rule.reserveAmmo ?? (id === "PISTOLA" ? 48 : 90)
+      }
+    ]));
+    const selectedWeaponId = Object.hasOwn(weapons, "RIFLE")
+      ? "RIFLE"
+      : Object.keys(weapons)[0] ?? "";
+    return { weapons, selectedWeaponId, medkits: 0, shieldCells: 0 };
+  }
 
   app.disable("x-powered-by");
   app.use(cors({ origin: appOrigin === "*" ? true : appOrigin }));
@@ -210,6 +283,35 @@ export function createGameServer(options: GameServerOptions = {}) {
       throw new Error(`maxPlayers must be an integer between 2 and ${maxPlayers}`);
     }
     const worldSeed = randomBytes(4).readUInt32BE(0) || 1;
+    const aircraftRoute = createAircraftRoute(worldSeed, aircraftDurationMs);
+    const worldRandom = createSeededRandom((worldSeed ^ 0x10ad_b07) >>> 0);
+    const flightDurationMs = options.botFlightDurationMs ?? 6_500;
+    const bots: Bot[] = createBotLandPositions(worldSeed).map((landPosition, index) => {
+      const launchDelayMs = options.botLaunchDelayMs ?? 1_000 + worldRandom() * 6_000;
+      return {
+        id: `bot-${String(index + 1).padStart(2, "0")}`,
+        position: { ...aircraftRoute.start },
+        rotation: { x: 0, y: Math.atan2(
+          aircraftRoute.end.x - aircraftRoute.start.x,
+          aircraftRoute.end.z - aircraftRoute.start.z
+        ), z: 0 },
+        landPosition,
+        health: 100,
+        maxHealth: 100,
+        eliminated: false,
+        state: "dropping",
+        airState: "plane",
+        visible: false,
+        targetPlayerId: null,
+        movement: { moving: false, aiming: false, firing: false },
+        eliminatedAt: null,
+        launchDelayMs,
+        flightDurationMs,
+        patrolTarget: { ...landPosition },
+        nextPatrolAt: 0,
+        nextShotAt: 0
+      };
+    });
     const room: Room = {
       id: randomUUID(),
       name: roomName,
@@ -219,9 +321,16 @@ export function createGameServer(options: GameServerOptions = {}) {
       maxPlayers: requestedMax,
       hostPlayerId: "",
       players: new Map(),
+      bots,
+      chests: new Map(createChestSpawns(worldSeed).map((chest) => [chest.id, {
+        ...chest, opened: false
+      }])),
+      loot: new Map(),
+      worldRandom,
+      nextLootId: 1,
       createdAt: new Date(now()).toISOString(),
       worldSeed,
-      aircraftRoute: createAircraftRoute(worldSeed, aircraftDurationMs),
+      aircraftRoute,
       startedAt: null
     };
     rooms.set(room.id, room);
@@ -291,7 +400,8 @@ export function createGameServer(options: GameServerOptions = {}) {
       airState: null,
       lastSequence: -1,
       recentActions: new Set(),
-      lastShotAt: new Map()
+      lastShotAt: new Map(),
+      inventory: createInventory()
     };
     room.players.set(id, player);
     if (!room.hostPlayerId) room.hostPlayerId = id;
@@ -370,9 +480,18 @@ export function createGameServer(options: GameServerOptions = {}) {
       eliminatedBy: null,
       source
     });
-    const alive = [...room.players.values()].filter((player) => !player.eliminated);
-    if (alive.length <= 1) finishRoom(room, "last_player_standing", alive[0]?.id);
+    finishIfResolved(room);
     emitRoomState(room);
+  }
+
+  function finishIfResolved(room: Room): void {
+    if (room.status !== "in_progress") return;
+    const alivePlayers = [...room.players.values()].filter((player) => !player.eliminated);
+    const botsRemain = room.bots.some((bot) => !bot.eliminated);
+    if (alivePlayers.length === 0) finishRoom(room, "all_players_eliminated");
+    else if (alivePlayers.length === 1 && !botsRemain) {
+      finishRoom(room, "last_player_standing", alivePlayers[0]?.id);
+    }
   }
 
   function tickWorld(): void {
@@ -390,12 +509,256 @@ export function createGameServer(options: GameServerOptions = {}) {
         initialStormRadius
       );
       io.to(`room:${room.id}`).emit("storm:state", state);
-      if (elapsedSeconds === 0 || state.elapsedMs === 0) continue;
-      for (const player of room.players.values()) {
-        if (room.status !== "in_progress") break;
-        if (!player.connected || !player.spawned || player.eliminated) continue;
-        if (Math.hypot(player.position.x - state.center.x, player.position.z - state.center.z) > state.radius) {
-          applyDamage(room, player, 3 * elapsedSeconds, "storm");
+      if (elapsedSeconds === 0) continue;
+      if (state.elapsedMs > 0) {
+        for (const player of room.players.values()) {
+          if (room.status !== "in_progress") break;
+          if (!player.connected || !player.spawned || player.eliminated) continue;
+          if (Math.hypot(player.position.x - state.center.x, player.position.z - state.center.z) > state.radius) {
+            applyDamage(room, player, 3 * elapsedSeconds, "storm");
+          }
+        }
+      }
+      if (room.status !== "in_progress") continue;
+      processReloads(room, currentTime);
+      tickBots(room, currentTime, elapsedSeconds);
+      io.to(`room:${room.id}`).emit("bots:state", {
+        serverNow: currentTime,
+        bots: room.bots.map(publicBot)
+      });
+    }
+  }
+
+  function emitInventory(room: Room, player: Player): void {
+    io.to(`room:${room.id}`).emit("inventory:state", {
+      playerId: player.id,
+      inventory: cloneInventory(player.inventory)
+    });
+  }
+
+  function emitLootState(room: Room): void {
+    io.to(`room:${room.id}`).emit("loot:state", {
+      chests: [...room.chests.values()].map((chest) => ({ ...chest, position: { ...chest.position } })),
+      loot: [...room.loot.values()].map((item) => ({ ...item, position: { ...item.position } }))
+    });
+  }
+
+  function addLoot(room: Room, type: LootSnapshot["type"], amount: number, x: number, z: number): LootSnapshot {
+    const item: LootSnapshot = {
+      id: `loot-${room.nextLootId++}`,
+      type,
+      amount,
+      position: { x, y: terrainHeight(x, z), z },
+      spawnedAt: now()
+    };
+    room.loot.set(item.id, item);
+    return item;
+  }
+
+  function dropBotLoot(room: Room, bot: Bot): void {
+    if (room.worldRandom() >= 0.92) return;
+    const roll = room.worldRandom();
+    const type = roll < 0.55 ? "ammo" : roll < 0.76 ? "shield" : "med";
+    const amount = type === "ammo" ? 24 : 1;
+    addLoot(
+      room,
+      type,
+      amount,
+      bot.position.x + (room.worldRandom() - 0.5) * 1.8,
+      bot.position.z + (room.worldRandom() - 0.5) * 1.8
+    );
+    emitLootState(room);
+  }
+
+  function eliminateBot(room: Room, bot: Bot, player?: Player): void {
+    if (bot.eliminated) return;
+    bot.eliminated = true;
+    bot.health = 0;
+    bot.state = "eliminated";
+    bot.movement = { moving: false, aiming: false, firing: false };
+    bot.targetPlayerId = null;
+    bot.eliminatedAt = now();
+    io.to(`room:${room.id}`).emit("bot:eliminated", {
+      botId: bot.id,
+      eliminatedBy: player?.id ?? null,
+      eliminatedAt: bot.eliminatedAt
+    });
+    if (player) {
+      player.shield = Math.min(100, player.shield + 25);
+      io.to(`room:${room.id}`).emit("player:health", {
+        playerId: player.id,
+        health: player.health,
+        shield: player.shield,
+        source: "bot_reward",
+        eliminated: false
+      });
+      emitInventory(room, player);
+    }
+    dropBotLoot(room, bot);
+    finishIfResolved(room);
+  }
+
+  function processReloads(room: Room, currentTime: number): void {
+    for (const player of room.players.values()) {
+      if (!player.reloadEndsAt || player.reloadEndsAt > currentTime) continue;
+      const weaponId = player.inventory.selectedWeaponId;
+      const weapon = player.inventory.weapons[weaponId];
+      if (!weapon) {
+        player.reloadEndsAt = undefined;
+        continue;
+      }
+      const rule = weaponRules[weaponId];
+      const capacity = rule?.magazineSize ?? (weaponId === "PISTOLA" ? 12 : 30);
+      const amount = Math.min(capacity - weapon.magazine, weapon.reserve);
+      weapon.magazine += amount;
+      weapon.reserve -= amount;
+      player.reloadEndsAt = undefined;
+      emitInventory(room, player);
+      io.to(`room:${room.id}`).emit("inventory:reload_completed", { playerId: player.id, weaponId });
+    }
+  }
+
+  function tickBots(room: Room, currentTime: number, elapsedSeconds: number): void {
+    if (room.startedAt === null) return;
+    const elapsedMs = Math.max(0, currentTime - room.startedAt);
+    const players = [...room.players.values()].filter((player) =>
+      player.connected && player.spawned && !player.eliminated && player.airState === "landed"
+    );
+    const storm = createStormSnapshot(
+      room.startedAt, currentTime, room.aircraftRoute.durationMs,
+      stormStartDelayMs, initialStormRadius
+    );
+
+    for (const bot of room.bots) {
+      if (bot.eliminated) continue;
+      if (elapsedMs < bot.launchDelayMs) {
+        bot.airState = "plane";
+        bot.state = "dropping";
+        bot.visible = false;
+        bot.movement = { moving: false, aiming: false, firing: false };
+        continue;
+      }
+
+      const flightProgress = Math.min(1, (elapsedMs - bot.launchDelayMs) / bot.flightDurationMs);
+      if (flightProgress < 1) {
+        const routeProgress = Math.min(1, elapsedMs / room.aircraftRoute.durationMs);
+        const route = room.aircraftRoute;
+        const planeX = route.start.x + (route.end.x - route.start.x) * routeProgress;
+        const planeY = route.start.y + (route.end.y - route.start.y) * routeProgress +
+          Math.sin(elapsedMs / 1000 * 1.7) * 0.5;
+        const planeZ = route.start.z + (route.end.z - route.start.z) * routeProgress;
+        bot.position = {
+          x: planeX + (bot.landPosition.x - planeX) * flightProgress,
+          y: planeY + (bot.landPosition.y - planeY) * flightProgress,
+          z: planeZ + (bot.landPosition.z - planeZ) * flightProgress
+        };
+        bot.airState = flightProgress < 0.62 ? "dive" : "chute";
+        bot.state = "dropping";
+        bot.visible = true;
+        bot.movement = { moving: true, aiming: false, firing: false };
+        bot.rotation.y = Math.atan2(
+          bot.landPosition.x - bot.position.x,
+          bot.landPosition.z - bot.position.z
+        );
+        continue;
+      }
+
+      if (bot.airState !== "landed") {
+        bot.position = { ...bot.landPosition };
+        bot.airState = "landed";
+        bot.state = "patrol";
+        bot.visible = true;
+      }
+
+      const outsideStorm = Math.hypot(
+        bot.position.x - storm.center.x,
+        bot.position.z - storm.center.z
+      ) > storm.radius;
+      if (outsideStorm) {
+        bot.health = Math.max(0, bot.health - 2 * elapsedSeconds);
+        if (bot.health === 0) {
+          eliminateBot(room, bot);
+          continue;
+        }
+      }
+
+      let target: Player | undefined;
+      let targetDistance = 75;
+      for (const player of players) {
+        const distance = Math.hypot(
+          player.position.x - bot.position.x,
+          player.position.z - bot.position.z
+        );
+        if (distance < targetDistance) {
+          target = player;
+          targetDistance = distance;
+        }
+      }
+
+      let destination: Vector3;
+      let speed = 3.8;
+      if (outsideStorm) {
+        destination = { x: storm.center.x, y: 0, z: storm.center.z };
+        speed = 5;
+        bot.state = "chasing";
+        bot.targetPlayerId = null;
+      } else if (target) {
+        destination = target.position;
+        bot.targetPlayerId = target.id;
+        bot.state = targetDistance < 16 ? "attacking" : "chasing";
+        speed = targetDistance < 16 ? 0 : 5.2;
+      } else {
+        bot.targetPlayerId = null;
+        bot.state = "patrol";
+        if (currentTime >= bot.nextPatrolAt ||
+          Math.hypot(bot.patrolTarget.x - bot.position.x, bot.patrolTarget.z - bot.position.z) < 3) {
+          const angle = room.worldRandom() * Math.PI * 2;
+          const radius = room.worldRandom() * storm.radius * 0.8;
+          bot.patrolTarget = {
+            x: storm.center.x + Math.cos(angle) * radius,
+            y: 0,
+            z: storm.center.z + Math.sin(angle) * radius
+          };
+          bot.nextPatrolAt = currentTime + (4 + room.worldRandom() * 5) * 1000;
+        }
+        destination = bot.patrolTarget;
+      }
+
+      const dx = destination.x - bot.position.x;
+      const dz = destination.z - bot.position.z;
+      const distance = Math.hypot(dx, dz);
+      const moving = distance > 1 && speed > 0;
+      if (moving) {
+        const step = Math.min(distance, speed * elapsedSeconds);
+        bot.position.x += dx / distance * step;
+        bot.position.z += dz / distance * step;
+        bot.rotation.y = Math.atan2(dx, dz);
+      } else if (target) {
+        bot.rotation.y = Math.atan2(
+          target.position.x - bot.position.x,
+          target.position.z - bot.position.z
+        );
+      }
+      const ground = Math.max(terrainHeight(bot.position.x, bot.position.z), -0.9);
+      bot.position.y += (ground - bot.position.y) * Math.min(1, elapsedSeconds * 12);
+      bot.movement = {
+        moving,
+        aiming: Boolean(target && targetDistance < 60),
+        firing: false
+      };
+
+      if (target && targetDistance < 60 && currentTime >= bot.nextShotAt) {
+        bot.nextShotAt = currentTime + (400 + room.worldRandom() * 500);
+        const hitChance = Math.max(0.08, 0.55 - targetDistance / 130);
+        if (room.worldRandom() < hitChance) {
+          applyDamage(room, target, 8, "bot");
+          bot.movement.firing = true;
+          io.to(`room:${room.id}`).emit("bot:shot", {
+            botId: bot.id,
+            targetPlayerId: target.id,
+            position: { ...bot.position },
+            serverNow: currentTime
+          });
         }
       }
     }
@@ -471,8 +834,19 @@ export function createGameServer(options: GameServerOptions = {}) {
         }
       },
       "x-socket-events": {
-        client: ["room:create", "room:find", "room:join", "room:start", "room:finish", "player:spawn", "player:move", "player:air-state", "player:action", "combat:fire"],
-        server: ["room:created", "room:joined", "room:state", "player:joined", "player:updated", "player:air-state", "player:health", "storm:state", "player:action", "combat:hit", "player:eliminated", "game:started", "game:finished", "server:error"]
+        client: [
+          "room:create", "room:find", "room:join", "room:start", "room:finish",
+          "player:spawn", "player:move", "player:air-state", "player:action",
+          "combat:fire", "loot:open", "loot:pickup", "inventory:select-weapon",
+          "inventory:reload", "inventory:use"
+        ],
+        server: [
+          "room:created", "room:joined", "room:state", "player:joined", "player:updated",
+          "player:air-state", "player:health", "storm:state", "player:action", "combat:hit",
+          "player:eliminated", "bots:state", "bot:eliminated", "bot:shot", "loot:state",
+          "loot:opened", "inventory:state", "inventory:reload_started",
+          "inventory:reload_completed", "game:started", "game:finished", "server:error"
+        ]
       }
     });
   });
@@ -674,6 +1048,166 @@ export function createGameServer(options: GameServerOptions = {}) {
       return { sequence: joined.player.lastSequence };
     });
 
+    register(socket, "loot:open", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before opening loot");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated ||
+        joined.player.airState !== "landed") {
+        throw new Error("Loot can only be opened by a living landed player");
+      }
+      if (!isRecord(raw) || typeof raw.chestId !== "string") {
+        throw new Error("A chestId is required");
+      }
+      const chest = joined.room.chests.get(raw.chestId);
+      if (!chest || chest.opened) throw new Error("Chest is not available");
+      const distance = Math.hypot(
+        chest.position.x - joined.player.position.x,
+        chest.position.z - joined.player.position.z
+      );
+      if (distance > 4.2) throw new Error("Chest is out of reach");
+      chest.opened = true;
+      const drops: LootSnapshot[] = [];
+      const types: LootSnapshot["type"][] = ["ammo", "ammo", "med", "shield"];
+      for (let index = 0; index < 3; index += 1) {
+        const type = types[Math.floor(joined.room.worldRandom() * types.length)]!;
+        const angle = joined.room.worldRandom() * Math.PI * 2;
+        const radius = 0.7 + joined.room.worldRandom() * 0.7;
+        drops.push(addLoot(
+          joined.room, type, type === "ammo" ? 30 : 1,
+          chest.position.x + Math.cos(angle) * radius,
+          chest.position.z + Math.sin(angle) * radius
+        ));
+      }
+      io.to(`room:${joined.room.id}`).emit("loot:opened", {
+        chestId: chest.id,
+        drops,
+        playerId: joined.player.id
+      });
+      emitLootState(joined.room);
+      return { chestId: chest.id, drops };
+    });
+
+    register(socket, "loot:pickup", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before picking up loot");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated ||
+        joined.player.airState !== "landed") {
+        throw new Error("Loot can only be picked up by a living landed player");
+      }
+      if (!isRecord(raw) || typeof raw.lootId !== "string") {
+        throw new Error("A lootId is required");
+      }
+      const item = joined.room.loot.get(raw.lootId);
+      if (!item) throw new Error("Loot is no longer available");
+      const distance = Math.hypot(
+        item.position.x - joined.player.position.x,
+        item.position.z - joined.player.position.z
+      );
+      if (distance > 1.8) throw new Error("Loot is out of reach");
+      const inventory = joined.player.inventory;
+      if (item.type === "ammo") {
+        const rifle = inventory.weapons.RIFLE;
+        const pistol = inventory.weapons.PISTOLA;
+        if (!rifle && !pistol) throw new Error("No compatible weapon can use this ammunition");
+        if (rifle) rifle.reserve += item.amount;
+        if (pistol) pistol.reserve += Math.ceil(item.amount * 0.55);
+      } else if (item.type === "med") {
+        if (inventory.medkits >= 5) throw new Error("Medkit inventory is full");
+        inventory.medkits += 1;
+      } else {
+        if (inventory.shieldCells >= 5) throw new Error("Shield inventory is full");
+        inventory.shieldCells += 1;
+      }
+      joined.room.loot.delete(item.id);
+      emitInventory(joined.room, joined.player);
+      emitLootState(joined.room);
+      return { lootId: item.id, inventory: cloneInventory(inventory) };
+    });
+
+    register(socket, "inventory:select-weapon", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before selecting a weapon");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated ||
+        joined.player.airState !== "landed") {
+        throw new Error("Weapons can only be selected by a living landed player");
+      }
+      if (!isRecord(raw) || typeof raw.weaponId !== "string" ||
+        !joined.player.inventory.weapons[raw.weaponId]) {
+        throw new Error("Weapon is not in the inventory");
+      }
+      if (joined.player.reloadEndsAt) throw new Error("Cannot switch weapons while reloading");
+      joined.player.inventory.selectedWeaponId = raw.weaponId;
+      emitInventory(joined.room, joined.player);
+      return { inventory: cloneInventory(joined.player.inventory) };
+    });
+
+    register(socket, "inventory:reload", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before reloading");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated ||
+        joined.player.airState !== "landed") {
+        throw new Error("Only a living landed player can reload");
+      }
+      if (!isRecord(raw) || typeof raw.weaponId !== "string" ||
+        raw.weaponId !== joined.player.inventory.selectedWeaponId) {
+        throw new Error("Reload must match the selected weapon");
+      }
+      if (joined.player.reloadEndsAt) throw new Error("Weapon is already reloading");
+      const weapon = joined.player.inventory.weapons[raw.weaponId];
+      const rule = weaponRules[raw.weaponId];
+      if (!weapon || !rule) throw new Error("Weapon is not in the inventory");
+      const capacity = rule.magazineSize ?? (raw.weaponId === "PISTOLA" ? 12 : 30);
+      if (weapon.magazine >= capacity || weapon.reserve <= 0) {
+        throw new Error("Weapon does not need or cannot be reloaded");
+      }
+      const reloadMs = rule.reloadMs ?? 1_600;
+      joined.player.reloadEndsAt = now() + reloadMs;
+      io.to(`room:${joined.room.id}`).emit("inventory:reload_started", {
+        playerId: joined.player.id,
+        weaponId: raw.weaponId,
+        endsAt: joined.player.reloadEndsAt
+      });
+      return { reloadEndsAt: joined.player.reloadEndsAt };
+    });
+
+    register(socket, "inventory:use", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before using an item");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated ||
+        joined.player.airState !== "landed") {
+        throw new Error("Items can only be used by a living landed player");
+      }
+      if (!isRecord(raw) || (raw.item !== "med" && raw.item !== "shield")) {
+        throw new Error("Item must be med or shield");
+      }
+      if (raw.item === "med") {
+        if (joined.player.inventory.medkits < 1 || joined.player.health >= 100) {
+          throw new Error("No usable medkit is available");
+        }
+        joined.player.inventory.medkits -= 1;
+        joined.player.health = Math.min(100, joined.player.health + 45);
+      } else {
+        if (joined.player.inventory.shieldCells < 1 || joined.player.shield >= 100) {
+          throw new Error("No usable shield cell is available");
+        }
+        joined.player.inventory.shieldCells -= 1;
+        joined.player.shield = Math.min(100, joined.player.shield + 40);
+      }
+      io.to(`room:${joined.room.id}`).emit("player:health", {
+        playerId: joined.player.id,
+        health: joined.player.health,
+        shield: joined.player.shield,
+        source: "inventory",
+        eliminated: false
+      });
+      emitInventory(joined.room, joined.player);
+      return {
+        health: joined.player.health,
+        shield: joined.player.shield,
+        inventory: cloneInventory(joined.player.inventory)
+      };
+    });
+
     register(socket, "player:action", (raw) => {
       const joined = findPlayer(socket.id);
       if (!joined) throw new Error("Join a room before sending actions");
@@ -705,35 +1239,25 @@ export function createGameServer(options: GameServerOptions = {}) {
       if (joined.player.airState !== "landed") throw new Error("Players can only fire after server-authorized landing");
       if (!isRecord(raw) || typeof raw.actionId !== "string" || raw.actionId.length < 1 ||
         raw.actionId.length > 128 || typeof raw.weaponId !== "string" ||
-        typeof raw.targetPlayerId !== "string") {
-        throw new Error("Fire action requires actionId, weaponId and targetPlayerId");
+        !validVector(raw.origin, maxCoordinate) || !validVector(raw.direction, 1)) {
+        throw new Error("Fire action requires a valid actionId, weaponId, origin and direction");
       }
       if (joined.player.recentActions.has(raw.actionId)) return { duplicate: true };
       const rule = weaponRules[raw.weaponId];
       if (!rule) throw new Error("Weapon has no server-configured rule");
-      const target = joined.room.players.get(raw.targetPlayerId);
-      if (!target || !target.connected || target.eliminated || target.id === joined.player.id) {
-        throw new Error("Target player is not available");
+      if (joined.player.inventory.selectedWeaponId !== raw.weaponId) {
+        throw new Error("Fired weapon is not selected");
       }
       const lastShotAt = joined.player.lastShotAt.get(raw.weaponId) ?? 0;
-      if (now() - lastShotAt < rule.cooldownMs) throw new Error("Weapon is on cooldown");
-      const distance = Math.hypot(
-        target.position.x - joined.player.position.x,
-        target.position.y - joined.player.position.y,
-        target.position.z - joined.player.position.z
-      );
-      if (distance > rule.range) throw new Error("Target is outside weapon range");
-      if (!validVector(raw.origin, maxCoordinate) || !validVector(raw.direction, 1)) {
-        throw new Error("Fire action origin/direction is invalid");
+      if (joined.player.lastShotAt.has(raw.weaponId) && now() - lastShotAt < rule.cooldownMs) {
+        throw new Error("Weapon is on cooldown");
       }
+      const weapon = joined.player.inventory.weapons[raw.weaponId];
+      if (!weapon || weapon.magazine <= 0) throw new Error("Weapon magazine is empty");
+      if (joined.player.reloadEndsAt) throw new Error("Cannot fire while reloading");
       {
         if (Math.hypot(raw.origin.x - joined.player.position.x, raw.origin.y - joined.player.position.y,
           raw.origin.z - joined.player.position.z) > 8) throw new Error("Fire origin is too far from the server player position");
-        const dx = target.position.x - raw.origin.x;
-        const dy = target.position.y + 1.2 - raw.origin.y;
-        const dz = target.position.z - raw.origin.z;
-        const targetDistance = Math.hypot(dx, dy, dz);
-        if (targetDistance <= 0 || targetDistance > rule.range) throw new Error("Target is outside weapon range");
         const directionLength = Math.hypot(raw.direction.x, raw.direction.y, raw.direction.z);
         if (directionLength < 0.999 || directionLength > 1.001) {
           throw new Error("Fire direction must be normalized");
@@ -746,37 +1270,109 @@ export function createGameServer(options: GameServerOptions = {}) {
         const facingDot = raw.direction.x * expectedDirection.x +
           raw.direction.y * expectedDirection.y + raw.direction.z * expectedDirection.z;
         if (facingDot < 0.75) throw new Error("Fire direction does not match the server-known player orientation");
-        const dot = (dx * raw.direction.x + dy * raw.direction.y + dz * raw.direction.z) / targetDistance;
-        if (dot < 0.985) throw new Error("Target is outside the aim cone");
       }
 
       trackAction(joined.player, raw.actionId);
       joined.player.lastShotAt.set(raw.weaponId, now());
-      const shieldDamage = Math.min(target.shield, rule.damage);
-      target.shield -= shieldDamage;
-      target.health = Math.max(0, target.health - (rule.damage - shieldDamage));
-      const result = {
-        actionId: raw.actionId,
-        attackerId: joined.player.id,
-        targetId: target.id,
-        weaponId: raw.weaponId,
-        damage: rule.damage,
-        health: target.health,
-        shield: target.shield,
-        eliminated: target.health === 0
+      weapon.magazine -= 1;
+      emitInventory(joined.room, joined.player);
+
+      const direction = raw.direction as Vector3;
+      const origin = raw.origin as Vector3;
+      let closestDistance = rule.range;
+      let botTarget: Bot | undefined;
+      let playerTarget: Player | undefined;
+      let headshot = false;
+      const intersectSphere = (center: Vector3, radius: number): number | undefined => {
+        const ox = origin.x - center.x;
+        const oy = origin.y - center.y;
+        const oz = origin.z - center.z;
+        const projection = -(ox * direction.x + oy * direction.y + oz * direction.z);
+        if (projection <= 0 || projection > closestDistance) return undefined;
+        const perpendicularSquared = ox * ox + oy * oy + oz * oz - projection * projection;
+        if (perpendicularSquared > radius * radius) return undefined;
+        return projection - Math.sqrt(radius * radius - perpendicularSquared);
       };
-      io.to(`room:${joined.room.id}`).emit("combat:hit", result);
-      if (target.health === 0 && !target.eliminated) {
-        target.eliminated = true;
-        io.to(`room:${joined.room.id}`).emit("player:eliminated", {
-          playerId: target.id,
-          eliminatedBy: joined.player.id
-        });
-        const alive = [...joined.room.players.values()].filter((player) => !player.eliminated);
-        if (alive.length <= 1) finishRoom(joined.room, "last_player_standing", alive[0]?.id);
-        emitRoomState(joined.room);
+
+      for (const bot of joined.room.bots) {
+        if (bot.eliminated || bot.airState !== "landed") continue;
+        const bodyDistance = intersectSphere({
+          x: bot.position.x, y: bot.position.y + 1.05, z: bot.position.z
+        }, 0.75);
+        const headDistance = intersectSphere({
+          x: bot.position.x, y: bot.position.y + 1.85, z: bot.position.z
+        }, 0.34);
+        const distance = Math.min(bodyDistance ?? Infinity, headDistance ?? Infinity);
+        if (distance < closestDistance) {
+          closestDistance = distance;
+          botTarget = bot;
+          playerTarget = undefined;
+          headshot = headDistance !== undefined && headDistance <= distance;
+        }
       }
-      return { result };
+      for (const target of joined.room.players.values()) {
+        if (target.id === joined.player.id || !target.connected || target.eliminated ||
+          !target.spawned || target.airState !== "landed") continue;
+        const distance = intersectSphere({
+          x: target.position.x, y: target.position.y + 1.2, z: target.position.z
+        }, 0.72);
+        if (distance !== undefined && distance < closestDistance) {
+          closestDistance = distance;
+          playerTarget = target;
+          botTarget = undefined;
+          headshot = false;
+        }
+      }
+
+      if (botTarget) {
+        const damage = headshot ? rule.headshotDamage ?? rule.damage : rule.damage;
+        botTarget.health = Math.max(0, botTarget.health - damage);
+        const eliminated = botTarget.health === 0;
+        io.to(`room:${joined.room.id}`).emit("combat:hit", {
+          actionId: raw.actionId,
+          attackerId: joined.player.id,
+          targetId: botTarget.id,
+          targetType: "bot",
+          weaponId: raw.weaponId,
+          damage,
+          health: botTarget.health,
+          eliminated,
+          headshot
+        });
+        if (eliminated) eliminateBot(joined.room, botTarget, joined.player);
+      } else if (playerTarget) {
+        const damage = headshot ? rule.headshotDamage ?? rule.damage : rule.damage;
+        const shieldDamage = Math.min(playerTarget.shield, damage);
+        playerTarget.shield -= shieldDamage;
+        playerTarget.health = Math.max(0, playerTarget.health - (damage - shieldDamage));
+        io.to(`room:${joined.room.id}`).emit("combat:hit", {
+          actionId: raw.actionId,
+          attackerId: joined.player.id,
+          targetId: playerTarget.id,
+          targetType: "player",
+          weaponId: raw.weaponId,
+          damage,
+          health: playerTarget.health,
+          shield: playerTarget.shield,
+          eliminated: playerTarget.health === 0,
+          headshot
+        });
+        if (playerTarget.health === 0 && !playerTarget.eliminated) {
+          playerTarget.eliminated = true;
+          io.to(`room:${joined.room.id}`).emit("player:eliminated", {
+            playerId: playerTarget.id,
+            eliminatedBy: joined.player.id
+          });
+          finishIfResolved(joined.room);
+          emitRoomState(joined.room);
+        }
+      }
+      return {
+        hit: Boolean(botTarget || playerTarget),
+        targetId: botTarget?.id ?? playerTarget?.id ?? null,
+        targetType: botTarget ? "bot" : playerTarget ? "player" : null,
+        headshot
+      };
     });
 
     socket.on("disconnect", () => {
@@ -795,10 +1391,7 @@ export function createGameServer(options: GameServerOptions = {}) {
         }
         if (joined.room.players.size === 0) rooms.delete(joined.room.id);
         else {
-          if (joined.room.status === "in_progress") {
-            const remaining = [...joined.room.players.values()].filter((player) => player.connected && !player.eliminated);
-            if (remaining.length <= 1) finishRoom(joined.room, "last_player_standing", remaining[0]?.id);
-          }
+          if (joined.room.status === "in_progress") finishIfResolved(joined.room);
           emitRoomState(joined.room);
         }
       }, reconnectGraceMs);

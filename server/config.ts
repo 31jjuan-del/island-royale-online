@@ -40,7 +40,19 @@ function readWeaponRules(): Record<string, WeaponRule> {
       !Number.isFinite((value as WeaponRule).range) ||
       (value as WeaponRule).range <= 0 ||
       !Number.isSafeInteger((value as WeaponRule).cooldownMs) ||
-      (value as WeaponRule).cooldownMs < 0
+      (value as WeaponRule).cooldownMs < 0 ||
+      ((value as WeaponRule).headshotDamage !== undefined &&
+        (!Number.isFinite((value as WeaponRule).headshotDamage) ||
+          (value as WeaponRule).headshotDamage! <= 0)) ||
+      ((value as WeaponRule).magazineSize !== undefined &&
+        (!Number.isSafeInteger((value as WeaponRule).magazineSize) ||
+          (value as WeaponRule).magazineSize! < 1)) ||
+      ((value as WeaponRule).reserveAmmo !== undefined &&
+        (!Number.isSafeInteger((value as WeaponRule).reserveAmmo) ||
+          (value as WeaponRule).reserveAmmo! < 0)) ||
+      ((value as WeaponRule).reloadMs !== undefined &&
+        (!Number.isSafeInteger((value as WeaponRule).reloadMs) ||
+          (value as WeaponRule).reloadMs! < 0))
     ) {
       throw new Error(`Invalid weapon rule for "${weaponId}"`);
     }
@@ -58,7 +70,7 @@ export const config = {
   weaponRules: Object.keys(readWeaponRules()).length
     ? readWeaponRules()
     : {
-        RIFLE: { damage: 25, range: 90, cooldownMs: 110 },
-        PISTOLA: { damage: 34, range: 48, cooldownMs: 280 }
+        RIFLE: { damage: 25, headshotDamage: 60, range: 90, cooldownMs: 110, magazineSize: 30, reserveAmmo: 90, reloadMs: 1_600 },
+        PISTOLA: { damage: 34, headshotDamage: 80, range: 48, cooldownMs: 280, magazineSize: 12, reserveAmmo: 48, reloadMs: 1_100 }
       }
 };
