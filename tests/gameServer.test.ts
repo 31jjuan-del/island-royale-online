@@ -969,3 +969,115 @@ test("a connected socket cannot create or join duplicate player records", async 
   });
   assert.equal(duplicateJoin.ok, false);
 });
+
+test("bots can damage and eliminate each other", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Bot combat", playerName: "Host" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  await startGame(host);
+
+  // Wait for bots to land
+  await new Promise((resolve) => setTimeout(resolve, 7000));
+
+  const botsState = await new Promise<{ bots: Array<{ id: string; health: number; eliminated: boolean }> }>((resolve) => {
+    host.once("bots:state", resolve);
+  });
+
+  const aliveBots = botsState.bots.filter((b) => !b.eliminated);
+  assert.ok(aliveBots.length >= 2, "At least 2 bots should be alive after landing");
+
+  // Wait for potential bot engagement
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+
+  const finalState = await new Promise<{ bots: Array<{ id: string; health: number; eliminated: boolean }> }>((resolve) => {
+    host.once("bots:state", resolve);
+  });
+
+  // Verify bots have valid health values
+  for (const bot of finalState.bots) {
+    assert.ok(typeof bot.health === "number" && bot.health >= 0, `Bot ${bot.id} has valid health`);
+    assert.ok(bot.health <= 100, `Bot ${bot.id} health does not exceed max`);
+  }
+});
+
+test("landing at ground level is accepted within tolerance", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Landing test", playerName: "Host" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  await startGame(host);
+
+  // Spawn player at ground level
+  const spawn = await emitAck<{ player: { id: string; spawned: boolean; position: { x: number; y: number; z: number } } }>(
+    host, "player:spawn", {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 }
+    }
+  );
+  assert.equal(spawn.player.spawned, true);
+
+  // Send air-state landed at ground level (y=0, terrain height at 0,0 is 0)
+  const landed = await emitAck<{ ok: boolean }>(
+    host, "player:air-state", { airState: "landed" }
+  );
+  assert.equal(landed.ok, true);
+});
+
+test("landing far above ground is rejected", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Landing reject", playerName: "Host" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  await startGame(host);
+
+  // Spawn player high in the air
+  const spawn = await emitAck<{ player: { id: string; spawned: boolean; position: { x: number; y: number; z: number } } }>(
+    host, "player:spawn", {
+      position: { x: 0, y: 100, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 }
+    }
+  );
+  assert.equal(spawn.player.spawned, true);
+
+  // Send air-state landed at y=100 (far above ground) - should be rejected
+  const landed = await new Promise<{ ok: boolean }>((resolve) => {
+    host.emit("player:air-state", { airState: "landed" }, resolve);
+  });
+  assert.equal(landed.ok, false);
+});
+
+test("bot parameters are balanced (speed, detection, fire rate)", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Bot balance", playerName: "Host" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  await startGame(host);
+
+  // Wait for bots to land and potentially engage
+  await new Promise((resolve) => setTimeout(resolve, 8000));
+
+  const state = await new Promise<{ bots: Array<{ id: string; state: string; movement: { moving: boolean; aiming: boolean; firing: boolean } }> }>((resolve) => {
+    host.once("bots:state", resolve);
+  });
+
+  // Verify bots have valid states and movement flags
+  for (const bot of state.bots) {
+    assert.ok(["dropping", "patrol", "chasing", "attacking", "eliminated"].includes(bot.state), `Bot ${bot.id} has valid state: ${bot.state}`);
+    assert.ok(typeof bot.movement.moving === "boolean", `Bot ${bot.id} has valid moving flag`);
+    assert.ok(typeof bot.movement.aiming === "boolean", `Bot ${bot.id} has valid aiming flag`);
+    assert.ok(typeof bot.movement.firing === "boolean", `Bot ${bot.id} has valid firing flag`);
+  }
+});

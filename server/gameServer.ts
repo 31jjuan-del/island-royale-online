@@ -44,6 +44,7 @@ type Bot = BotSnapshot & {
   patrolTarget: Vector3;
   nextPatrolAt: number;
   nextShotAt: number;
+  targetBotId: string | null;
 };
 
 type Room = {
@@ -162,10 +163,10 @@ function cloneInventory(inventory: InventorySnapshot): InventorySnapshot {
 
 function publicBot(bot: Bot): BotSnapshot {
   const { id, position, rotation, landPosition, health, maxHealth, eliminated, state,
-    airState, visible, targetPlayerId, movement, eliminatedAt } = bot;
+    airState, visible, targetPlayerId, targetBotId, movement, eliminatedAt } = bot;
   return {
     id, position: { ...position }, rotation: { ...rotation }, landPosition: { ...landPosition },
-    health, maxHealth, eliminated, state, airState, visible, targetPlayerId,
+    health, maxHealth, eliminated, state, airState, visible, targetPlayerId, targetBotId,
     movement: { ...movement }, eliminatedAt
   };
 }
@@ -305,6 +306,7 @@ export function createGameServer(options: GameServerOptions = {}) {
         airState: "plane",
         visible: false,
         targetPlayerId: null,
+        targetBotId: null,
         movement: { moving: false, aiming: false, firing: false },
         eliminatedAt: null,
         launchDelayMs,
@@ -491,6 +493,19 @@ export function createGameServer(options: GameServerOptions = {}) {
     emitRoomState(room);
   }
 
+  function applyBotDamage(room: Room, target: Bot, amount: number, sourceBotId: string): void {
+    if (target.eliminated || amount <= 0) return;
+    target.health = Math.max(0, target.health - amount);
+    io.to(`room:${room.id}`).emit("bot:health", {
+      botId: target.id,
+      health: target.health,
+      sourceBotId,
+      eliminated: target.health === 0
+    });
+    if (target.health !== 0) return;
+    eliminateBot(room, target);
+  }
+
   function finishIfResolved(room: Room): void {
     if (room.status !== "in_progress") return;
     const alivePlayers = [...room.players.values()].filter((player) => !player.eliminated);
@@ -631,6 +646,7 @@ export function createGameServer(options: GameServerOptions = {}) {
     const players = [...room.players.values()].filter((player) =>
       player.connected && player.spawned && !player.eliminated && player.airState === "landed"
     );
+    const aliveBots = room.bots.filter((bot) => !bot.eliminated && bot.airState === "landed");
     const storm = createStormSnapshot(
       room.startedAt, currentTime, room.aircraftRoute.durationMs,
       stormStartDelayMs, initialStormRadius
@@ -689,8 +705,10 @@ export function createGameServer(options: GameServerOptions = {}) {
         }
       }
 
+      // Build candidate targets: players first, then other alive bots
       let target: Player | undefined;
-      let targetDistance = 75;
+      let targetBot: Bot | undefined;
+      let targetDistance = 50;
       for (const player of players) {
         const distance = Math.hypot(
           player.position.x - bot.position.x,
@@ -698,24 +716,66 @@ export function createGameServer(options: GameServerOptions = {}) {
         );
         if (distance < targetDistance) {
           target = player;
+          targetBot = undefined;
+          targetDistance = distance;
+        }
+      }
+      for (const other of aliveBots) {
+        if (other.id === bot.id) continue;
+        const distance = Math.hypot(
+          other.position.x - bot.position.x,
+          other.position.z - bot.position.z
+        );
+        if (distance < targetDistance) {
+          target = undefined;
+          targetBot = other;
           targetDistance = distance;
         }
       }
 
+      // Line-of-sight check: skip targets blocked by terrain/obstacles
+      let hasLOS = true;
+      const targetEntity = target || targetBot;
+      if (targetEntity) {
+        const tx = targetEntity.position.x;
+        const tz = targetEntity.position.z;
+        const bx = bot.position.x;
+        const bz = bot.position.z;
+        const steps = Math.max(2, Math.ceil(targetDistance / 5));
+        for (let i = 1; i <= steps; i++) {
+          const t = i / steps;
+          const sx = bx + (tx - bx) * t;
+          const sz = bz + (tz - bz) * t;
+          if (Math.hypot(sx - tx, sz - tz) < 3) break;
+          const ground = terrainHeight(sx, sz);
+          const botHeight = bot.position.y;
+          if (ground > botHeight + 1.2) {
+            hasLOS = false;
+            break;
+          }
+        }
+      }
+
       let destination: Vector3;
-      let speed = 3.8;
+      let speed = 2.5;
+      let nowTargetPlayerId: string | null = null;
+      let nowTargetBotId: string | null = null;
+
       if (outsideStorm) {
         destination = { x: storm.center.x, y: 0, z: storm.center.z };
-        speed = 5;
+        speed = 3.5;
         bot.state = "chasing";
-        bot.targetPlayerId = null;
-      } else if (target) {
+      } else if (target && hasLOS && targetDistance < 50) {
         destination = target.position;
-        bot.targetPlayerId = target.id;
-        bot.state = targetDistance < 16 ? "attacking" : "chasing";
-        speed = targetDistance < 16 ? 0 : 5.2;
+        nowTargetPlayerId = target.id;
+        bot.state = targetDistance < 14 ? "attacking" : "chasing";
+        speed = targetDistance < 14 ? 0 : 3.5;
+      } else if (targetBot && hasLOS && targetDistance < 50) {
+        destination = targetBot.position;
+        nowTargetBotId = targetBot.id;
+        bot.state = targetDistance < 14 ? "attacking" : "chasing";
+        speed = targetDistance < 14 ? 0 : 3.5;
       } else {
-        bot.targetPlayerId = null;
         bot.state = "patrol";
         if (currentTime >= bot.nextPatrolAt ||
           Math.hypot(bot.patrolTarget.x - bot.position.x, bot.patrolTarget.z - bot.position.z) < 3) {
@@ -731,6 +791,9 @@ export function createGameServer(options: GameServerOptions = {}) {
         destination = bot.patrolTarget;
       }
 
+      bot.targetPlayerId = nowTargetPlayerId;
+      bot.targetBotId = nowTargetBotId;
+
       const dx = destination.x - bot.position.x;
       const dz = destination.z - bot.position.z;
       const distance = Math.hypot(dx, dz);
@@ -740,32 +803,44 @@ export function createGameServer(options: GameServerOptions = {}) {
         bot.position.x += dx / distance * step;
         bot.position.z += dz / distance * step;
         bot.rotation.y = Math.atan2(dx, dz);
-      } else if (target) {
+      } else if (targetEntity) {
         bot.rotation.y = Math.atan2(
-          target.position.x - bot.position.x,
-          target.position.z - bot.position.z
+          targetEntity.position.x - bot.position.x,
+          targetEntity.position.z - bot.position.z
         );
       }
       const ground = Math.max(terrainHeight(bot.position.x, bot.position.z), -0.9);
       bot.position.y += (ground - bot.position.y) * Math.min(1, elapsedSeconds * 12);
+      const aiming = Boolean(hasLOS && targetEntity && targetDistance < 60);
       bot.movement = {
         moving,
-        aiming: Boolean(target && targetDistance < 60),
+        aiming,
         firing: false
       };
 
-      if (target && targetDistance < 60 && currentTime >= bot.nextShotAt) {
-        bot.nextShotAt = currentTime + (400 + room.worldRandom() * 500);
-        const hitChance = Math.max(0.08, 0.55 - targetDistance / 130);
+      const targetEntityForShot = targetEntity;
+      if (targetEntityForShot && hasLOS && targetDistance < 60 && currentTime >= bot.nextShotAt) {
+        bot.nextShotAt = currentTime + (800 + room.worldRandom() * 700);
+        const hitChance = Math.max(0.05, 0.45 - targetDistance / 120);
         if (room.worldRandom() < hitChance) {
-          applyDamage(room, target, 8, "bot");
           bot.movement.firing = true;
-          io.to(`room:${room.id}`).emit("bot:shot", {
-            botId: bot.id,
-            targetPlayerId: target.id,
-            position: { ...bot.position },
-            serverNow: currentTime
-          });
+          if (target) {
+            applyDamage(room, target, 8, "bot");
+            io.to(`room:${room.id}`).emit("bot:shot", {
+              botId: bot.id,
+              targetPlayerId: target.id,
+              position: { ...bot.position },
+              serverNow: currentTime
+            });
+          } else if (targetBot) {
+            applyBotDamage(room, targetBot, 8, bot.id);
+            io.to(`room:${room.id}`).emit("bot:shot", {
+              botId: bot.id,
+              targetBotId: targetBot.id,
+              position: { ...bot.position },
+              serverNow: currentTime
+            });
+          }
         }
       }
     }
@@ -945,7 +1020,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       if (!allowedTransition) throw new Error("Air-state transition is not allowed");
       if (nextState === "landed") {
         const ground = Math.max(0, terrainHeight(joined.player.position.x, joined.player.position.z));
-        if (Math.abs(joined.player.position.y - ground) > 6) {
+        if (Math.abs(joined.player.position.y - ground) > 10) {
           throw new Error("Landing is only accepted at the shared terrain surface");
         }
       }
@@ -1031,8 +1106,29 @@ export function createGameServer(options: GameServerOptions = {}) {
       const dx = raw.position.x - joined.player.position.x;
       const dy = raw.position.y - joined.player.position.y;
       const dz = raw.position.z - joined.player.position.z;
-      if (Math.hypot(dx, dy, dz) > maxMovementSpeed * elapsedSeconds + 1) {
-        throw new Error("Movement exceeds the configured speed limit");
+      const horizontalDist = Math.hypot(dx, dz);
+      const verticalDist = Math.abs(dy);
+      const airState = typeof raw.airState === "string" ? raw.airState : undefined;
+      const isAirborne = airState === "dive" || airState === "chute";
+      const ground = Math.max(0, terrainHeight(raw.position.x, raw.position.z));
+      if (isAirborne) {
+        const maxAirHorizontal = airState === "chute" ? 14 : 24;
+        if (horizontalDist > maxAirHorizontal * elapsedSeconds + 1) {
+          throw new Error("Air movement exceeds the configured speed limit");
+        }
+        if (verticalDist > 40 * elapsedSeconds + 2) {
+          throw new Error("Vertical speed exceeds the configured air limit");
+        }
+        if (raw.position.y < ground - 5 || raw.position.y > 200) {
+          throw new Error("Air position outside valid bounds");
+        }
+      } else {
+        if (Math.hypot(dx, dy, dz) > maxMovementSpeed * elapsedSeconds + 1) {
+          throw new Error("Movement exceeds the configured speed limit");
+        }
+        if (airState === "landed" && Math.abs(raw.position.y - ground) > 10) {
+          throw new Error("Landing is only accepted at the shared terrain surface");
+        }
       }
       if (raw.movement !== undefined && (!isRecord(raw.movement) ||
         Object.values(raw.movement).some((value) => typeof value !== "boolean"))) {
@@ -1041,6 +1137,9 @@ export function createGameServer(options: GameServerOptions = {}) {
       joined.player.position = { ...raw.position };
       joined.player.rotation = { ...raw.rotation };
       joined.player.movement = raw.movement as Record<string, boolean> | undefined ?? {};
+      if (airState === "dive" || airState === "chute" || airState === "landed" || airState === "plane") {
+        joined.player.airState = airState;
+      }
       joined.player.lastSequence = raw.sequence as number;
       joined.player.lastMovementAt = now();
       const update = {
@@ -1048,7 +1147,8 @@ export function createGameServer(options: GameServerOptions = {}) {
         position: joined.player.position,
         rotation: joined.player.rotation,
         movement: joined.player.movement,
-        sequence: joined.player.lastSequence
+        sequence: joined.player.lastSequence,
+        airState: joined.player.airState
       };
       socket.to(`room:${joined.room.id}`).emit("player:updated", update);
       return { sequence: joined.player.lastSequence };

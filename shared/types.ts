@@ -63,6 +63,7 @@ export type BotSnapshot = {
   airState: BotAirState;
   visible: boolean;
   targetPlayerId: string | null;
+  targetBotId: string | null;
   movement: { moving: boolean; aiming: boolean; firing: boolean };
   eliminatedAt: number | null;
 };

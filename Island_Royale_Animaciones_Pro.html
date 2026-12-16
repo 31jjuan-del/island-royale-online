@@ -335,11 +335,14 @@ if(window.io){
   ensureHumanPlayer(payload);
   if(payload.id===multiplayerPlayerId){serverSpawned=true;pl.hp=payload.health;pl.sh=payload.shield;pl.alive=!payload.eliminated;pl.air='plane';pl.m.visible=false}
  });
- multiplayerSocket.on('player:updated',payload=>{
+multiplayerSocket.on('player:updated',payload=>{
   const entry=humanPlayers.get(payload.id);if(!entry||payload.id===multiplayerPlayerId)return;
   entry.snapshot.position=payload.position;entry.snapshot.rotation=payload.rotation;entry.snapshot.lastSequence=payload.sequence;
-  entry.target.set(payload.position.x,payload.position.y,payload.position.z);entry.m.rotation.y=(payload.rotation.y||0)+Math.PI;
- });
+  if(payload.airState!==undefined)entry.snapshot.airState=payload.airState;
+  entry.target.set(payload.position.x,payload.position.y,payload.position.z);
+  entry.m.rotation.y=(payload.rotation.y||0)+Math.PI;
+  entry.m.visible=!entry.snapshot.eliminated&&entry.snapshot.connected&&(payload.airState||'')!=='plane';
+});
  multiplayerSocket.on('combat:hit',payload=>{
   if(payload.targetType==='bot'){
    const bot=bots.find(item=>item.botId===payload.targetId);
@@ -358,16 +361,21 @@ if(window.io){
   if(payload.eliminated)die();
  });
  multiplayerSocket.on('bots:state',payload=>syncBots(payload.bots,payload.serverNow));
- multiplayerSocket.on('bot:eliminated',payload=>{
-  const bot=bots.find(item=>item.botId===payload.botId);
-  if(bot){bot.serverEliminated=true;bot.hp=0;bot.dead=.01;bot.movement={moving:false,aiming:false,firing:false}}
-  if(payload.eliminatedBy===multiplayerPlayerId){kills++;toast('☠ BOT ELIMINADO  +25 🛡')}
- });
- multiplayerSocket.on('bot:shot',payload=>{
-  if(payload.targetPlayerId!==multiplayerPlayerId)return;
-  const bot=bots.find(item=>item.botId===payload.botId);if(!bot)return;
-  bot.m.updateMatrixWorld();tracer(bot.m.localToWorld(mz.set(.3,1.35,1)).clone(),V(pl.p.x,pl.p.y+1.2,pl.p.z));
- });
+  multiplayerSocket.on('bot:eliminated',payload=>{
+   const bot=bots.find(item=>item.botId===payload.botId);
+   if(bot){bot.serverEliminated=true;bot.hp=0;bot.dead=.01;bot.movement={moving:false,aiming:false,firing:false}}
+   if(payload.eliminatedBy===multiplayerPlayerId){kills++;toast('☠ BOT ELIMINADO  +25 🛡')}
+  });
+  multiplayerSocket.on('bot:health',payload=>{
+   const bot=bots.find(item=>item.botId===payload.botId);
+   if(bot)bot.hp=payload.health;
+  });
+  multiplayerSocket.on('bot:shot',payload=>{
+   if(payload.targetPlayerId===multiplayerPlayerId){
+    const bot=bots.find(item=>item.botId===payload.botId);if(!bot)return;
+    bot.m.updateMatrixWorld();tracer(bot.m.localToWorld(mz.set(.3,1.35,1)).clone(),V(pl.p.x,pl.p.y+1.2,pl.p.z));
+   }
+  });
  multiplayerSocket.on('loot:state',payload=>syncLootState(payload));
  multiplayerSocket.on('loot:opened',payload=>{
   const chest=chests.find(item=>item.userData.id===payload.chestId);
@@ -621,7 +629,7 @@ function syncBots(snapshots,serverNow=Date.now()){
  snapshots.forEach((state,index)=>{
   let bot=bots[index];if(!bot)return;
   const first=!bot.botId;bot.botId=state.id;bot.hp=state.health;bot.serverState=state.state;bot.serverAirState=state.airState;bot.serverEliminated=state.eliminated;
-  bot.serverTarget=state.targetPlayerId;bot.see=state.movement.aiming;bot.serverMoving=state.movement.moving;bot.serverFiring=state.movement.firing;
+  bot.serverTarget=state.targetPlayerId;bot.serverTargetBot=state.targetBotId;bot.see=state.movement.aiming;bot.serverMoving=state.movement.moving;bot.serverFiring=state.movement.firing;
   bot.air=state.airState==='landed'?0:1;bot.land=V(state.landPosition.x,state.landPosition.y,state.landPosition.z);
   bot.target=bot.target||V(state.position.x,state.position.y,state.position.z);bot.target.set(state.position.x,state.position.y,state.position.z);
   if(first)bot.p.set(state.position.x,state.position.y,state.position.z);
@@ -990,10 +998,17 @@ function applyAirState(playerId,state){
  if(state==='chute'&&!entry.chute)entry.chute=mkChute(0xff6ea8);
 }
 function requestAirTransition(state){
- if(!multiplayerPlayerId){applyAirState(null,state);return Promise.resolve()}
- if(DR.transitionPending)return Promise.resolve();
- DR.transitionPending=true;
- return socketAck('player:air-state',{airState:state}).then(()=>applyAirState(multiplayerPlayerId,state)).finally(()=>{DR.transitionPending=false});
+  if(!multiplayerPlayerId){applyAirState(null,state);return Promise.resolve()}
+  if(DR.transitionPending)return Promise.resolve();
+  DR.transitionPending=true;
+  return socketAck('player:air-state',{airState:state}).then(()=>applyAirState(multiplayerPlayerId,state)).finally(()=>{DR.transitionPending=false});
+}
+function sendLandingPosition(){
+  if(!multiplayerPlayerId||!multiplayerSocket)return Promise.resolve();
+  return new Promise(resolve=>{
+    multiplayerSocket.emit('player:move',{position:{x:pl.p.x,y:pl.p.y,z:pl.p.z},rotation:{x:pl.pitch,y:pl.yaw,z:0},movement:{forward:false,backward:false,left:false,right:false,crouch:!!pl.crouch},sequence:multiplayerSequence++},()=>resolve());
+    setTimeout(resolve,50);
+  });
 }
 function act(){if(S.paused)return;if(pl.air==='plane')requestAirTransition('dive').catch(e=>toast(e.message));else if(pl.air==='dive')requestAirTransition('chute').catch(e=>toast(e.message))}
 const tap=(e,f)=>{e.addEventListener('touchstart',v=>{v.preventDefault();f()},{passive:false});e.addEventListener('mousedown',v=>{v.stopPropagation();if(!touch)f()})};tap(jb_,act);tap(cr,()=>pl.crouch^=1);
@@ -1019,7 +1034,7 @@ const open=pl.air==='chute',sp=open?13:22;DR.vx=(DR.vx||0)+((-s*iz+c*ix)*sp-(DR.
 p.x+=DR.vx*dt;p.z+=DR.vz*dt;const rr=Math.hypot(p.x,p.z);if(rr>205){p.x*=205/rr;p.z*=205/rr}
 pl.vy+=((open?-8:-36)-pl.vy)*exq(open?2.2:1.2,dt);p.y+=pl.vy*dt;const g=H(p.x,p.z);
 if(!open&&p.y-Math.max(g,0)<42)act();
-if(p.y<=Math.max(g,0)&&!DR.landingPending){while(H(p.x,p.z)<1){p.x*=.98;p.z*=.98}push(p,.6);p.y=H(p.x,p.z);pl.inv=2;if(pl.m.userData.c)pl.m.userData.land=.45;snd(300,.3,.9);burst(p,0xc9b98a,14);toast('¡Aterrizaje!');if(multiplayerPlayerId){DR.landingPending=true;requestAirTransition('landed').then(()=>{DR.landingPending=false}).catch(e=>{DR.landingPending=false;toast(e.message)})}else applyAirState(null,'landed')}
+if(p.y<=Math.max(g,0)&&!DR.landingPending){while(H(p.x,p.z)<1){p.x*=.98;p.z*=.98}push(p,.6);p.y=H(p.x,p.z);pl.inv=2;if(pl.m.userData.c)pl.m.userData.land=.45;snd(300,.3,.9);burst(p,0xc9b98a,14);toast('¡Aterrizaje!');if(multiplayerPlayerId){DR.landingPending=true;sendLandingPosition().then(()=>requestAirTransition('landed')).then(()=>{DR.landingPending=false}).catch(e=>{DR.landingPending=false;toast(e.message)})}else applyAirState(null,'landed')}
 pl.m.position.copy(p);pl.m.rotation.y=pl.yaw+Math.PI;pl.m.visible=true}
 const cv_=V(0,0,0);let camd=1;
 function follow(dt){const p=pl.p,d=dir(pl.yaw,pl.pitch);
@@ -1045,9 +1060,10 @@ anim(b.m,dt,{air,vy:0,turn:0,crouch:0,aim:b.see&&air===null,pitch,reload:false,s
 })}
 else bots.forEach(b=>{if(!(b.air&&botDrop(b,dt)))botStep(b,dt)});
 step(dt);lootStep(dt);if(pl.alive)follow(dt);storm();hud(dt)}else if(!run&&($('ov').style.display!=='flex'||!time)){const a=n*.00007;cam.position.set(Math.cos(a)*170,60,Math.sin(a)*170);cam.lookAt(0,4,0)}
+// Network sync: send position during air states AND on ground
 if(matchStarted&&run&&pl.alive&&serverSpawned&&!S.paused&&n-lastNetworkSync>=50&&multiplayerSocket){
- lastNetworkSync=n;
- multiplayerSocket.emit('player:move',{position:{x:pl.p.x,y:pl.p.y,z:pl.p.z},rotation:{x:pl.pitch,y:pl.yaw,z:0},movement:{forward:!!(k.KeyW||joy.y>.2),backward:!!k.KeyS,left:!!k.KeyA,right:!!k.KeyD,crouch:!!pl.crouch},sequence:multiplayerSequence++},()=>{});
+  lastNetworkSync=n;
+  multiplayerSocket.emit('player:move',{position:{x:pl.p.x,y:pl.p.y,z:pl.p.z},rotation:{x:pl.pitch,y:pl.yaw,z:0},movement:{forward:!!(k.KeyW||joy.y>.2),backward:!!k.KeyS,left:!!k.KeyA,right:!!k.KeyD,crouch:!!pl.crouch},airState:pl.air,sequence:multiplayerSequence++},()=>{});
 }
 for(const [id,entry] of humanPlayers){
  if(id===multiplayerPlayerId||entry.snapshot.eliminated||!entry.m.visible)continue;
