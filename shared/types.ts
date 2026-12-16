@@ -12,6 +12,20 @@ export type Rotation3 = {
 
 export type RoomStatus = "waiting" | "starting" | "in_progress" | "finished";
 
+export type AirState = "plane" | "dive" | "chute" | "landed";
+
+export type AircraftRoute = {
+  start: Vector3;
+  end: Vector3;
+  durationMs: number;
+};
+
+export type StormSnapshot = {
+  center: Vector3;
+  radius: number;
+  elapsedMs: number;
+};
+
 export type WeaponRule = {
   damage: number;
   range: number;
@@ -29,6 +43,7 @@ export type PlayerSnapshot = {
   shield: number;
   eliminated: boolean;
   spawned: boolean;
+  airState: AirState | null;
   lastSequence: number;
 };
 
@@ -41,6 +56,11 @@ export type RoomSnapshot = {
   maxPlayers: number;
   players: PlayerSnapshot[];
   createdAt: string;
+  worldSeed: number;
+  aircraftRoute: AircraftRoute;
+  startedAt: number | null;
+  serverNow: number;
+  storm: StormSnapshot;
 };
 
 export type SocketAck<T = Record<string, unknown>> =

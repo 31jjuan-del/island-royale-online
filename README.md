@@ -1,10 +1,11 @@
-# Island Royale Online — Multiplayer Stability Update 0.2.0
+# Island Royale Online — World Sync Update 0.3.0
 
 Servidor Express/Socket.IO y cliente Three.js integrado de Island Royale
 Online. El cliente original, `Island_Royale_Animaciones_Pro.html`, se sirve junto
 a `three.min.js` y mantiene mapa, bots, loot, tormenta, avión, paracaídas,
 animaciones y controles táctiles. Los jugadores humanos se sincronizan con
-autoridad del servidor.
+autoridad del servidor. Las salas asignan semilla y ruta del avión desde el
+servidor; el mapa se regenera con esa semilla antes de construir la escena.
 
 ## Requirements and local setup
 
@@ -59,13 +60,16 @@ Requests accept an acknowledgement callback returning `{ ok: true, ... }` or
 | `room:start` / `room:finish` | Host-only lifecycle actions; start requires two connected players |
 | `player:spawn` | Server registers the aircraft corridor spawn before movement |
 | `player:move` | `{ position, rotation, movement?, sequence }` after server spawn |
+| `player:air-state` | `{ airState: "dive" \| "chute" \| "landed" }`; validates flight phases and landing height |
 | `player:action` | `{ actionId, action, payload? }` (allowlisted action names) |
 | `combat:fire` | `{ actionId, weaponId, targetPlayerId, origin, direction }` |
 
 Movement and actions broadcast as `player:updated` and `player:action`.
 Lifecycle and combat events include `room:state`, `game:starting`,
 `game:started`, `game:start_cancelled`, `game:finished`, `player:spawned`,
-`combat:hit`, and `player:eliminated`. Repeated action IDs are not applied
+`player:air-state`, `storm:state`, `player:health`, `combat:hit`, and
+`player:eliminated`. Room snapshots include `worldSeed`, `aircraftRoute`,
+`startedAt`, and the current storm state. Repeated action IDs are not applied
 twice. Socket.IO player IDs and reconnect tokens are server-issued; the token
 is a bearer secret and must not be shared.
 
@@ -74,11 +78,15 @@ is a bearer secret and must not be shared.
 The main HTML loads `three.min.js` and `/socket.io/socket.io.js` from this
 server. JUGAR joins or creates a room; the host explicitly starts it after at
 least two players join. The server announces `waiting`, `starting`,
-`in_progress`, and `finished` states. Players register the flight spawn with
-`player:spawn`, then send movement at 20 Hz. Reconnect credentials are held in
-`sessionStorage` for the lifetime of the browser tab and the main client
-reclaims its existing player record instead of creating a duplicate.
-JUGAR SOLO retains the original local bot match.
+`in_progress`, and `finished` states. The page reloads once with the room's
+seed so the original map generator creates matching terrain, buildings, trees,
+rocks, and initial bot/loot placements. Aircraft route and start timestamp are
+shared; jump, parachute, and landing phases are validated and broadcast.
+Storm timing, radius, and damage are server-owned. Players register their
+flight spawn with `player:spawn`, then send movement at 20 Hz. Reconnect
+credentials are held in `sessionStorage` for the lifetime of the browser tab
+and the main client reclaims its existing player record instead of creating a
+duplicate. JUGAR SOLO retains the original local bot match.
 
 `client/islandRoyaleMultiplayer.js` remains available as a standalone adapter:
 
@@ -124,7 +132,7 @@ can be overridden. The server applies damage, shield absorption, elimination,
 and last-player-standing termination. It checks shooter/target status,
 cooldown, range, an aim cone, and that the supplied shot origin is close to the
 last server-known player position. It cannot authoritatively verify line of
-sight, projectile travel, hitboxes, or collision with the randomized world.
+sight, projectile travel, hitboxes, or collision with the generated world.
 
 Movement validates finite bounded coordinates, monotonic sequences, and a
 configurable generic speed bound. Tune `maxMovementSpeed` in the server
@@ -149,13 +157,15 @@ with `npm start`, and uses `/api/health` for health checks.
 
 - Room state is in-memory and is lost on server restart; cross-instance
   matchmaking requires a shared store before horizontal scaling.
-- Bots, loot/chests, inventory, storm damage, aircraft path, and parachute
-  remain client-side game simulation. They are not synchronized between human
-  clients; local damage from bots/storm is disabled in multiplayer to avoid
-  diverging from server health.
-- Static world geometry is randomized separately on each client, so the server
-  has no trusted shared collision map for line-of-sight validation. Local
-  scenery raycasts are not authoritative and do not guarantee identical hits.
+- Bot AI, bot health/eliminations, loot/chests, and inventory remain local
+  simulations; the seed synchronizes their initial generated placements only.
+  Their subsequent state is not shared or server-authoritative.
+- The server owns storm radius/timing and storm damage, and owns the aircraft
+  route/timeline and player air-phase transitions. Player flight physics still
+  runs on the client and is bounded by the existing movement validator.
+- The server does not yet have the exact generated obstacle geometry. It cannot
+  authoritatively validate line of sight or collisions with buildings, rocks,
+  or trees; local scenery raycasts remain non-authoritative.
 - Session storage is tab-scoped and JavaScript-readable, not an HttpOnly secret
   store. Reconnection is supported within the grace window; long-term account
   authentication is not implemented.

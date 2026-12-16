@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { io as createClient, type Socket } from "socket.io-client";
 import { createGameServer } from "../server/gameServer.js";
+import { createAircraftRoute, createSeededRandom, terrainHeight } from "../shared/worldSync.js";
 
 const servers: Array<ReturnType<typeof createGameServer>> = [];
 const clients: Socket[] = [];
@@ -51,7 +54,7 @@ function nextEvent<T>(socket: Socket, event: string): Promise<T> {
 }
 
 async function startGame(socket: Socket) {
-  const started = nextEvent<{ status: string; players: unknown[] }>(socket, "game:started");
+  const started = nextEvent<{ status: string; players: unknown[]; startedAt: number | null }>(socket, "game:started");
   const response = await emitAck<{ status: string }>(socket, "room:start", {});
   assert.equal(response.status, "starting");
   return started;
@@ -62,6 +65,28 @@ async function spawnPlayer(socket: Socket, x = 0, yaw = 0) {
     position: { x, y: 120, z: 0 },
     rotation: { x: 0, y: yaw, z: 0 }
   });
+}
+
+async function landPlayer(socket: Socket, x = 0, yaw = 0) {
+  const ground = Math.max(0, terrainHeight(x, 0));
+  await emitAck(socket, "player:move", {
+    position: { x, y: ground + 1, z: 0 },
+    rotation: { x: 0, y: yaw, z: 0 },
+    sequence: 1
+  });
+  await emitAck(socket, "player:air-state", { airState: "dive" });
+  await emitAck(socket, "player:air-state", { airState: "landed" });
+  return ground + 1;
+}
+
+async function movePlayerToGround(socket: Socket, x: number, yaw = 0) {
+  const y = Math.max(0, terrainHeight(x, 0)) + 1;
+  await emitAck(socket, "player:move", {
+    position: { x, y, z: 0 },
+    rotation: { x: 0, y: yaw, z: 0 },
+    sequence: 1
+  });
+  return y;
 }
 
 afterEach(async () => {
@@ -77,7 +102,9 @@ test("HTTP health, OpenAPI, public room creation and private room hiding", async
 
   const game = await fetch(`${url}/Island_Royale_Animaciones_Pro.html`);
   assert.equal(game.status, 200);
-  assert.match(await game.text(), /Island Royale/);
+  assert.match(await game.text(), /client\/worldSeed\.js/);
+  const browserSeed = await fetch(`${url}/client/worldSeed.js`);
+  assert.equal(browserSeed.status, 200);
   assert.equal((await fetch(`${url}/three.min.js`)).status, 200);
   assert.equal((await fetch(`${url}/server/gameServer.ts`)).status, 404);
 
@@ -149,10 +176,114 @@ test("private invite joining, game start, movement synchronization and duplicate
   assert.equal(duplicate.duplicate, true);
 });
 
+test("room seed and server-generated aircraft route are identical for every connected client", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const guest = await client(url);
+  const otherHost = await client(url);
+  const created = await emitAck<{
+    room: { id: string; worldSeed: number; aircraftRoute: { start: object; end: object; durationMs: number } }
+  }>(host, "room:create", { name: "Seeded island", playerName: "Host" });
+  const joined = await emitAck<{
+    room: { worldSeed: number; aircraftRoute: { start: object; end: object; durationMs: number } }
+  }>(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+
+  assert.ok(Number.isSafeInteger(created.room.worldSeed) && created.room.worldSeed > 0);
+  assert.equal(joined.room.worldSeed, created.room.worldSeed);
+  assert.deepEqual(joined.room.aircraftRoute, created.room.aircraftRoute);
+  assert.deepEqual(created.room.aircraftRoute, createAircraftRoute(created.room.worldSeed));
+  const otherRoom = await emitAck<{ room: { worldSeed: number } }>(
+    otherHost, "room:create", { name: "Another island", playerName: "Other" }
+  );
+  assert.notEqual(otherRoom.room.worldSeed, created.room.worldSeed);
+  const random = createSeededRandom(42);
+  assert.deepEqual([random(), random(), random()], [
+    0.6011037519201636,
+    0.44829055899754167,
+    0.8524657934904099
+  ]);
+  const browserContext: { createIslandRandom?: (seed: number) => () => number } = {};
+  runInNewContext(readFileSync("client/worldSeed.js", "utf8"), browserContext);
+  const browserRandom = browserContext.createIslandRandom?.(42);
+  assert.ok(browserRandom);
+  assert.deepEqual([browserRandom(), browserRandom(), browserRandom()], [
+    0.6011037519201636,
+    0.44829055899754167,
+    0.8524657934904099
+  ]);
+});
+
+test("aircraft launch and landing transitions are server-validated and broadcast", async () => {
+  const { url } = await setup({ maxMovementSpeed: 5000 });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Flight phase", playerName: "Host" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Guest" });
+  const started = startGame(host);
+  await spawnPlayer(host);
+  await spawnPlayer(guest, 2);
+  const game = await started;
+  assert.equal(game.startedAt !== null, true);
+  const airborneShot = await new Promise<Record<string, unknown>>((resolve) => {
+    host.emit("combat:fire", {}, resolve);
+  });
+  assert.equal(airborneShot.ok, false);
+  const falseLanding = await new Promise<Record<string, unknown>>((resolve) => {
+    host.emit("player:air-state", { airState: "landed" }, resolve);
+  });
+  assert.equal(falseLanding.ok, false);
+  await movePlayerToGround(host, 0);
+
+  const invalid = await new Promise<Record<string, unknown>>((resolve) => {
+    host.emit("player:air-state", { airState: "chute" }, resolve);
+  });
+  assert.equal(invalid.ok, false);
+
+  const dive = nextEvent<{ playerId: string; airState: string }>(guest, "player:air-state");
+  await emitAck(host, "player:air-state", { airState: "dive" });
+  assert.equal((await dive).airState, "dive");
+  const chute = nextEvent<{ playerId: string; airState: string }>(guest, "player:air-state");
+  await emitAck(host, "player:air-state", { airState: "chute" });
+  assert.equal((await chute).airState, "chute");
+  const landed = nextEvent<{ playerId: string; airState: string }>(guest, "player:air-state");
+  await emitAck(host, "player:air-state", { airState: "landed" });
+  assert.equal((await landed).airState, "landed");
+});
+
+test("storm phase and server-owned damage are shared with multiple clients", async () => {
+  const { url } = await setup({
+    worldTickMs: 20,
+    aircraftDurationMs: 0,
+    stormStartDelayMs: 0,
+    initialStormRadius: 18
+  });
+  const host = await client(url);
+  const guest = await client(url);
+  const created = await emitAck<{ room: { id: string } }>(
+    host, "room:create", { name: "Storm sync", playerName: "Outside" }
+  );
+  await emitAck(guest, "room:join", { roomId: created.room.id, playerName: "Inside" });
+  const started = startGame(host);
+  await spawnPlayer(host, 200);
+  await spawnPlayer(guest, 0);
+  await started;
+
+  const outsideDamage = nextEvent<{ playerId: string; health: number; source: string }>(host, "player:health");
+  const hostStorm = nextEvent<{ radius: number; center: { x: number; z: number } }>(host, "storm:state");
+  const guestStorm = nextEvent<{ radius: number; center: { x: number; z: number } }>(guest, "storm:state");
+  const damage = await outsideDamage;
+  assert.equal(damage.source, "storm");
+  assert.ok(damage.health < 100);
+  assert.deepEqual(await hostStorm, await guestStorm);
+});
+
 test("configured combat applies shield before health, eliminates, and closes the match", async () => {
   const { url } = await setup({
     initialHealth: 20,
     initialShield: 10,
+    maxMovementSpeed: 5000,
     weaponRules: { rifle: { damage: 25, range: 50, cooldownMs: 0 } }
   });
   const host = await client(url);
@@ -167,11 +298,15 @@ test("configured combat applies shield before health, eliminates, and closes the
   await spawnPlayer(host, 0, -Math.PI / 2);
   await spawnPlayer(target, 2);
   await started;
+  const hostGround = await landPlayer(host, 0, -Math.PI / 2);
+  await movePlayerToGround(target, 2);
+  await emitAck(target, "player:air-state", { airState: "dive" });
+  await emitAck(target, "player:air-state", { airState: "landed" });
 
   const hit = nextEvent<{ targetId: string; health: number; shield: number }>(target, "combat:hit");
   await emitAck(host, "combat:fire", {
     actionId: "shot-1", weaponId: "rifle", targetPlayerId: joined.playerId,
-    origin: { x: 0, y: 121.2, z: 0 }, direction: { x: 1, y: 0, z: 0 }
+    origin: { x: 0, y: hostGround + 1.2, z: 0 }, direction: { x: 1, y: 0, z: 0 }
   });
   const hitResult = await hit;
   assert.equal(hitResult.targetId, joined.playerId);
@@ -182,7 +317,7 @@ test("configured combat applies shield before health, eliminates, and closes the
   const finished = nextEvent<{ reason: string }>(host, "game:finished");
   await emitAck(host, "combat:fire", {
     actionId: "shot-2", weaponId: "rifle", targetPlayerId: joined.playerId,
-    origin: { x: 0, y: 121.2, z: 0 }, direction: { x: 1, y: 0, z: 0 }
+    origin: { x: 0, y: hostGround + 1.2, z: 0 }, direction: { x: 1, y: 0, z: 0 }
   });
   assert.equal((await eliminated).playerId, joined.playerId);
   assert.equal((await finished).reason, "last_player_standing");
@@ -362,6 +497,7 @@ test("the match finishes for the remaining player after a disconnect grace perio
 test("eliminated players cannot fire, move, or emit gameplay actions", async () => {
   const { url } = await setup({
     initialHealth: 1,
+    maxMovementSpeed: 5000,
     weaponRules: { rifle: { damage: 5, range: 50, cooldownMs: 0 } }
   });
   const shooter = await client(url);
@@ -379,13 +515,16 @@ test("eliminated players cannot fire, move, or emit gameplay actions", async () 
   await spawnPlayer(target, 1);
   await spawnPlayer(third, 2);
   await started;
+  const shooterGround = await landPlayer(shooter, 0, -Math.PI / 2);
+  await movePlayerToGround(target, 1);
+  await movePlayerToGround(third, 2);
 
   const eliminated = nextEvent<{ playerId: string }>(target, "player:eliminated");
   await emitAck(shooter, "combat:fire", {
     actionId: "lethal-shot",
     weaponId: "rifle",
     targetPlayerId: victim.playerId,
-    origin: { x: 0, y: 121.2, z: 0 },
+    origin: { x: 0, y: shooterGround + 1.2, z: 0 },
     direction: { x: 1, y: 0, z: 0 }
   });
   assert.equal((await eliminated).playerId, victim.playerId);
@@ -417,6 +556,7 @@ test("eliminated players cannot fire, move, or emit gameplay actions", async () 
 
 test("fire requires a valid server-relative origin and normalized aim direction", async () => {
   const { url } = await setup({
+    maxMovementSpeed: 5000,
     weaponRules: { rifle: { damage: 5, range: 50, cooldownMs: 0 } }
   });
   const shooter = await client(url);
@@ -431,6 +571,10 @@ test("fire requires a valid server-relative origin and normalized aim direction"
   await spawnPlayer(shooter);
   await spawnPlayer(target, 2);
   await started;
+  await landPlayer(shooter);
+  await movePlayerToGround(target, 2);
+  await emitAck(target, "player:air-state", { airState: "dive" });
+  await emitAck(target, "player:air-state", { airState: "landed" });
 
   const invalid = await new Promise<Record<string, unknown>>((resolve) => {
     shooter.emit("combat:fire", {

@@ -88,8 +88,10 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b1220;font:700 14px 
 <div id="ov"><h1>ISLAND ROYALE</h1><p>Sobrevive a 14 bots y a la tormenta. Cada baja te da +25 de escudo.<br>PC: WASD · ratón · clic dispara · Espacio salta · Shift corre · E loot · 3/4 consumibles.<br>Móvil: joystick izquierdo, desliza a la derecha para apuntar. Acércate a una caja y toca ABRIR; recoge el loot caminando encima. Durante el vuelo toca SALTAR; en caída toca ABRIR PARACAÍDAS.</p><button id="go">MULTIJUGADOR</button><button id="solo" class="sec">JUGAR SOLO</button><button id="startRoom" style="display:none">INICIAR PARTIDA</button><button id="cf" class="sec">CONFIGURACIÓN</button></div>
 <script src="/three.min.js"></script>
 <script src="/socket.io/socket.io.js"></script>
+<script src="/client/worldSeed.js"></script>
 <script>
-const T=THREE,$=i=>document.getElementById(i),R=Math.random,V=(x,y,z)=>new T.Vector3(x,y,z);
+const seedValue=new URLSearchParams(location.search).get('worldSeed'),parsedSeed=seedValue===null?NaN:Number(seedValue),worldSeed=Number.isSafeInteger(parsedSeed)&&parsedSeed>0?parsedSeed:null;
+const T=THREE,$=i=>document.getElementById(i),R=worldSeed===null?Math.random:window.createIslandRandom(worldSeed),V=(x,y,z)=>new T.Vector3(x,y,z);
 const C=h=>new T.Color(h).convertSRGBToLinear(),sm=(v,a,b)=>{v=Math.min(1,Math.max(0,(v-a)/(b-a)));return v*v*(3-2*v)};
 const touch='ontouchstart' in window||navigator.maxTouchPoints>0;if(touch)document.body.classList.add('t');
 function hs(x,y){const n=Math.sin(x*127.1+y*311.7)*43758.5453;return n-Math.floor(n)}
@@ -195,7 +197,7 @@ spawnPoint();
 const bots=[],NB=14;let alive=NB,kills=0,time=0,run=0,ammo=30,rl=0,fcd=0,fl=0,hm=0,firing=false;
 /* Red multijugador: sala real, jugadores remotos y acciones autorizadas por el servidor. */
 const humanPlayers=new Map(),RECONNECT_KEY='island-royale-session';
-let multiplayerSocket=null,multiplayerRoom=null,multiplayerPlayerId=null,matchStarted=false,networkStartPending=false,serverSpawned=false,hasConnectedBefore=false,multiplayerSequence=0;
+let multiplayerSocket=null,multiplayerRoom=null,multiplayerPlayerId=null,matchStarted=false,networkStartPending=false,serverSpawned=false,hasConnectedBefore=false,multiplayerSequence=0,serverClockOffset=0;
 let savedPlayerName='Player';
 try{savedPlayerName=(localStorage.getItem('ir-player-name')||'Player').slice(0,32)}catch(e){}
 function readSession(){try{return JSON.parse(sessionStorage.getItem(RECONNECT_KEY)||'null')}catch{return null}}
@@ -206,6 +208,12 @@ function saveSession(result){
 }
 function clearSession(){try{sessionStorage.removeItem(RECONNECT_KEY)}catch(e){}}
 let savedSession=readSession(),resumePlayer=null;
+function ensureRoomWorld(room){
+ if(!room||!Number.isSafeInteger(room.worldSeed)||room.worldSeed<=0)throw new Error('El servidor no proporcionó una semilla de mundo válida');
+ if(worldSeed===room.worldSeed)return false;
+ const url=new URL(location.href);url.searchParams.set('worldSeed',String(room.worldSeed));location.replace(url.href);return true;
+}
+function syncServerClock(room){if(Number.isFinite(room?.serverNow))serverClockOffset=room.serverNow-Date.now()}
 const socketAck=(event,payload)=>new Promise((resolve,reject)=>{
  if(!multiplayerSocket||!multiplayerSocket.connected){reject(new Error('Sin conexión al servidor'));return}
  multiplayerSocket.timeout(5000).emit(event,payload,(timeoutError,response)=>{
@@ -215,10 +223,11 @@ const socketAck=(event,payload)=>new Promise((resolve,reject)=>{
 });
 function ensureHumanPlayer(snapshot){
  let entry=humanPlayers.get(snapshot.id);
- if(!entry){const m=mk(snapshot.id===multiplayerPlayerId?0x2f7de1:0xff6ea8,0x222222);m.position.set(snapshot.position.x,snapshot.position.y,snapshot.position.z);m.visible=true;scene.add(m);entry={snapshot,m,target:V(snapshot.position.x,snapshot.position.y,snapshot.position.z)};humanPlayers.set(snapshot.id,entry)}
+ if(!entry){const m=mk(snapshot.id===multiplayerPlayerId?0x2f7de1:0xff6ea8,0x222222);m.position.set(snapshot.position.x,snapshot.position.y,snapshot.position.z);m.visible=true;scene.add(m);entry={snapshot,m,target:V(snapshot.position.x,snapshot.position.y,snapshot.position.z),chute:null};humanPlayers.set(snapshot.id,entry)}
  entry.snapshot=snapshot;
  if(snapshot.id!==multiplayerPlayerId)entry.target.set(snapshot.position.x,snapshot.position.y,snapshot.position.z);
- entry.m.visible=!snapshot.eliminated&&snapshot.connected;
+ entry.m.visible=!snapshot.eliminated&&snapshot.connected&&snapshot.airState!=='plane';
+ if(snapshot.airState==='chute'&&!entry.chute)entry.chute=mkChute(0xff6ea8);
  return entry;
 }
 function syncHumanPlayers(room){
@@ -235,14 +244,14 @@ if(window.io){
   if(savedSession&&(!multiplayerPlayerId||isReconnect)&&!networkStartPending)void restoreMultiplayerSession();
  });
  multiplayerSocket.on('disconnect',()=>{if(multiplayerPlayerId)serverSpawned=false});
- multiplayerSocket.on('room:state',payload=>{multiplayerRoom=payload;syncHumanPlayers(payload);refreshRoomControls()});
+ multiplayerSocket.on('room:state',payload=>{multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);refreshRoomControls()});
  multiplayerSocket.on('player:joined',payload=>ensureHumanPlayer(payload));
  multiplayerSocket.on('player:reconnected',payload=>ensureHumanPlayer(payload));
  multiplayerSocket.on('player:disconnected',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){entry.snapshot.connected=false;entry.m.visible=false}});
  multiplayerSocket.on('player:left',payload=>{const entry=humanPlayers.get(payload.playerId);if(entry){scene.remove(entry.m);humanPlayers.delete(payload.playerId)}});
  multiplayerSocket.on('player:spawned',payload=>{
   ensureHumanPlayer(payload);
-  if(payload.id===multiplayerPlayerId){serverSpawned=true;pl.hp=payload.health;pl.sh=payload.shield;pl.alive=!payload.eliminated}
+  if(payload.id===multiplayerPlayerId){serverSpawned=true;pl.hp=payload.health;pl.sh=payload.shield;pl.alive=!payload.eliminated;pl.air='plane';pl.m.visible=false}
  });
  multiplayerSocket.on('player:updated',payload=>{
   const entry=humanPlayers.get(payload.id);if(!entry||payload.id===multiplayerPlayerId)return;
@@ -256,6 +265,20 @@ if(window.io){
   }
   const target=humanPlayers.get(payload.targetId);if(target)target.snapshot.eliminated=payload.eliminated;
  });
+ multiplayerSocket.on('player:health',payload=>{
+  if(payload.playerId!==multiplayerPlayerId)return;
+  pl.hp=payload.health;pl.sh=payload.shield;
+  if(payload.eliminated)die();
+ });
+ multiplayerSocket.on('storm:state',payload=>{
+  if(multiplayerRoom)multiplayerRoom.storm=payload;
+  sc.x=payload.center.x;sc.z=payload.center.z;sc.r=payload.radius;
+ });
+ multiplayerSocket.on('player:air-state',payload=>{
+  const entry=humanPlayers.get(payload.playerId);
+  if(entry){entry.snapshot.airState=payload.airState;entry.m.visible=!entry.snapshot.eliminated&&entry.snapshot.connected&&payload.airState!=='plane'}
+  applyAirState(payload.playerId,payload.airState);
+ });
  multiplayerSocket.on('player:eliminated',payload=>{
   const entry=humanPlayers.get(payload.playerId);if(entry){entry.snapshot.eliminated=true;entry.m.visible=false}
   if(payload.playerId===multiplayerPlayerId)die();
@@ -263,7 +286,7 @@ if(window.io){
  multiplayerSocket.on('game:starting',()=>{toast('La partida comienza en breve');refreshRoomControls()});
  multiplayerSocket.on('game:start_cancelled',()=>toast('Faltan jugadores conectados; la sala sigue esperando'));
  multiplayerSocket.on('game:started',payload=>{
-  multiplayerRoom=payload;syncHumanPlayers(payload);
+  multiplayerRoom=payload;syncServerClock(payload);syncHumanPlayers(payload);
   resumePlayer=payload.players.find(p=>p.id===multiplayerPlayerId)||resumePlayer;
   beginMultiplayerMatch();refreshRoomControls();
  });
@@ -290,14 +313,15 @@ async function rejoinSavedSession(){
  if(!savedSession||!multiplayerSocket?.connected)return false;
  const joined=await socketAck('room:join',{roomId:savedSession.roomId,playerName:savedPlayerName,reconnectToken:savedSession.reconnectToken});
  savedSession={...savedSession,playerId:joined.playerId};multiplayerPlayerId=joined.playerId;
- saveSession(joined);multiplayerRoom=joined.room;resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
+ saveSession(joined);if(ensureRoomWorld(joined.room))return true;
+ multiplayerRoom=joined.room;syncServerClock(joined.room);resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
  if(resumePlayer)multiplayerSequence=resumePlayer.lastSequence+1;
  syncHumanPlayers(joined.room);
  if(joined.room.status==='in_progress'&&resumePlayer){
   if(matchStarted){
    pl.hp=resumePlayer.health;pl.sh=resumePlayer.shield;pl.alive=!resumePlayer.eliminated;
    serverSpawned=resumePlayer.spawned&&!resumePlayer.eliminated;
-   if(resumePlayer.spawned){pl.p.set(resumePlayer.position.x,resumePlayer.position.y,resumePlayer.position.z);pl.yaw=resumePlayer.rotation.y;pl.pitch=resumePlayer.rotation.x;pl.m.position.copy(pl.p)}
+    if(resumePlayer.spawned){pl.p.set(resumePlayer.position.x,resumePlayer.position.y,resumePlayer.position.z);pl.yaw=resumePlayer.rotation.y;pl.pitch=resumePlayer.rotation.x;pl.air=resumePlayer.airState==='landed'?null:resumePlayer.airState;pl.m.position.copy(pl.p);pl.m.visible=pl.alive&&pl.air!=='plane'}
    if(resumePlayer.eliminated){pl.dt=0;pl.ov=0;run=1}
   }else if(resumePlayer.eliminated){pl.alive=false;pl.hp=0;run=1;dstep(0)}
   else beginMultiplayerMatch();
@@ -330,6 +354,10 @@ async function joinOrCreateMultiplayer(){
   else joined=await socketAck('room:create',{name:'Isla de '+savedPlayerName,isPrivate:false,maxPlayers:16,playerName:savedPlayerName});
   multiplayerRoom=joined.room;multiplayerPlayerId=joined.playerId;resumePlayer=joined.room.players.find(p=>p.id===joined.playerId)||null;
   savedSession={roomId:joined.room.id,playerId:joined.playerId,reconnectToken:joined.reconnectToken};saveSession(joined);
+  if(ensureRoomWorld(joined.room)){
+   return;
+  }
+  syncServerClock(joined.room);
    syncHumanPlayers(joined.room);refreshRoomControls();
    if(joined.room.status==='in_progress')beginMultiplayerMatch();
  }catch(e){toast(e instanceof Error?e.message:'Error al conectar')}
@@ -450,7 +478,7 @@ anim(b.m,dt,{air:null,vy:0,turn:0,crouch:0,aim:!!(see&&d<60),pitch:Math.atan2(pl
 if(see&&b.st>.3&&d<60&&(b.f-=dt)<=0){b.f=.4+R()*.5;b.m.updateMatrixWorld();const from=V(p.x,p.y+1.65,p.z),vis=exposed(from);if(!vis.length){b.see=false;return}
 const t=vis[R()*vis.length|0].clone(),ok=R()<Math.max(.08,.55-d/130)*vis.length/5;if(!ok){t.x+=(R()-.5)*5;t.y+=(R()-.5)*3;t.z+=(R()-.5)*5}
 const u=block(from,t),end=from.clone().lerp(t,u);if(ok&&u===1)hurt(8);else if(u<1)burst(end,0xd9c9a0,3);tracer(b.m.localToWorld(mz.set(.3,1.35,1)).clone(),end);snd(900,.1,.25*Math.max(0,1-d/80))}}
-function storm(){sc.r=Math.max(18,235-Math.max(0,time-20)*1.4);sw.scale.set(sc.r,1,sc.r)}
+function storm(){if(multiplayerPlayerId&&multiplayerRoom?.storm){sc.x=multiplayerRoom.storm.center.x;sc.z=multiplayerRoom.storm.center.z;sc.r=multiplayerRoom.storm.radius}else sc.r=Math.max(18,235-Math.max(0,time-20)*1.4);sw.position.x=sc.x;sw.position.z=sc.z;sw.scale.set(sc.r,1,sc.r)}
 function endGame(w){if(!run)return;run=0;firing=false;if(document.exitPointerLock)document.exitPointerLock();const o=$('ov');o.style.display='flex';o.innerHTML='<h1>'+(w?'#1 VICTORY ROYALE':'ELIMINADO')+'</h1><p>Eliminaciones: '+kills+' · Tiempo: '+(time|0)+' s</p><button onclick="location.reload()">JUGAR DE NUEVO</button>'}
 /* hud */
 const mm0=document.createElement('canvas');mm0.width=mm0.height=120;{const g=mm0.getContext('2d');px(g,120,(x,y)=>{const h=H(x/120*440-220,y/120*440-220);return h<-.5?[40,120,170]:h<1.6?[214,196,140]:[60+h*2|0,130+h*1.5|0,60]})}
@@ -496,9 +524,10 @@ function beginLocalMatch(online=Boolean(multiplayerPlayerId)){
   if(ac.state==='suspended')ac.resume();
   sr(45);
   if(online&&resumePlayer?.spawned){
+   configureAircraft();
    pl.p.set(resumePlayer.position.x,resumePlayer.position.y,resumePlayer.position.z);
    pl.yaw=resumePlayer.rotation.y;pl.pitch=resumePlayer.rotation.x;pl.hp=resumePlayer.health;pl.sh=resumePlayer.shield;
-   pl.alive=!resumePlayer.eliminated;pl.m.position.copy(pl.p);pl.m.visible=pl.alive;pl.air=null;serverSpawned=true;
+   pl.alive=!resumePlayer.eliminated;pl.m.position.copy(pl.p);pl.air=resumePlayer.airState==='landed'?null:resumePlayer.airState;pl.m.visible=pl.alive&&pl.air!=='plane';serverSpawned=true;
   }else if(online){
    pl.hp=resumePlayer?.health??100;pl.sh=resumePlayer?.shield??0;pl.alive=!resumePlayer?.eliminated;
    deploy();serverSpawned=false;
@@ -660,37 +689,65 @@ function mkChute(col){const g=new T.Group(),geo=new T.SphereGeometry(2.7,20,6,0,
 const top=new T.Mesh(geo,new T.MeshStandardMaterial({vertexColors:true,side:T.DoubleSide,roughness:.8}));top.scale.y=.6;top.position.y=3.6;top.castShadow=true;const L=[];for(let i=0;i<10;i++){const t=i*.6283,r=2.34;L.push(Math.cos(t)*r,4.4,Math.sin(t)*r,(i<5?.3:-.3),1.55,0)}const lg_=new T.BufferGeometry();lg_.setAttribute('position',new T.Float32BufferAttribute(L,3));g.add(top,new T.LineSegments(lg_,new T.LineBasicMaterial({color:0x222222})));g.visible=false;g.userData={top,base:p.array.slice(),o:0};scene.add(g);return g}
 function chuteStep(c,m,open,dt){const u=c.userData;u.o=Math.max(0,Math.min(1,u.o+(open?dt/.9:-dt*3)));c.visible=u.o>0;if(!c.visible)return;const e=u.o*u.o*(3-2*u.o);c.position.copy(m.position);c.rotation.set(0,m.rotation.y,m.rotation.z*.6);c.scale.set(.15+.85*e,.35+.65*e,.15+.85*e);const p=u.top.geometry.attributes.position,b=u.base;for(let i=0;i<p.count;i++){const k=1+Math.sin(time*7+b[i*3]*2.3+b[i*3+2]*1.7)*.035;p.setXYZ(i,b[i*3]*k,b[i*3+1]*(2-k),b[i*3+2]*k)}p.needsUpdate=true}
 /* sequence */
-const DR={on:0,t:0,a:V(-190,120,-70),b:V(190,120,90),chute:mkChute(0x2f7de1)};pl.air=null;pl.crouch=0;pl.swapT=0;pl.shot=0;
+const DR={on:0,t:0,duration:10,serverStartedAt:null,landingPending:false,transitionPending:false,a:V(-190,120,-70),b:V(190,120,90),chute:mkChute(0x2f7de1)};pl.air=null;pl.crouch=0;pl.swapT=0;pl.shot=0;
 const ui=(id,txt,css)=>{const d=document.createElement('div');d.id=id;d.className='b';d.textContent=txt;d.style.cssText='position:fixed;z-index:4;color:#fff;font:bold 14px sans-serif;text-align:center;background:#000a;border-radius:12px;padding:12px 16px;display:none;'+css;document.body.appendChild(d);return d};
 const jb_=ui('dj','SALTAR','left:50%;bottom:22%;transform:translateX(-50%);min-width:130px'),info=ui('di','','left:50%;top:12px;transform:translateX(-50%);pointer-events:none'),cr=ui('dc','AGACHARSE','right:12px;top:42%');
-function act(){if(S.paused)return;if(pl.air==='plane'){pl.air='dive';pl.p.copy(plane.position);pl.p.y-=4;pl.vy=-4;pl.yaw=Math.atan2(-(DR.b.x-DR.a.x),-(DR.b.z-DR.a.z));pl.pitch=-.35;snd(900,.4,.5)}else if(pl.air==='dive'){pl.air='chute';snd(1400,.5,.8)}}
+function configureAircraft(){
+ const route=multiplayerRoom?.aircraftRoute,startAt=multiplayerRoom?.startedAt;
+ if(!route||!Number.isFinite(startAt))return false;
+ DR.a.set(route.start.x,route.start.y,route.start.z);DR.b.set(route.end.x,route.end.y,route.end.z);DR.duration=route.durationMs/1000;DR.serverStartedAt=startAt;
+ DR.t=Math.max(0,(Date.now()+serverClockOffset-startAt)/1000);const progress=Math.min(1,DR.t/DR.duration);
+ plane.position.lerpVectors(DR.a,DR.b,progress);plane.position.y+=Math.sin(DR.t*1.7)*.5;DR.on=DR.t<DR.duration*1.5;plane.visible=DR.on;
+ return true;
+}
+function applyAirState(playerId,state){
+ if(playerId===multiplayerPlayerId){
+  if(state==='dive'&&pl.air==='plane'){pl.air='dive';pl.p.copy(plane.position);pl.p.y-=4;pl.vy=-4;pl.yaw=Math.atan2(-(DR.b.x-DR.a.x),-(DR.b.z-DR.a.z));pl.pitch=-.35;snd(900,.4,.5)}
+  else if(state==='chute'&&pl.air==='dive'){pl.air='chute';snd(1400,.5,.8)}
+  else if(state==='landed'&&pl.air){pl.air=null;pl.vy=0;pl.g=1;pl.m.visible=true;DR.vx=DR.vz=0;pl.pitch=-.1}
+  return;
+ }
+ const entry=humanPlayers.get(playerId);if(!entry)return;
+ entry.snapshot.airState=state;entry.m.visible=!entry.snapshot.eliminated&&entry.snapshot.connected&&state!=='plane';
+ if(state==='chute'&&!entry.chute)entry.chute=mkChute(0xff6ea8);
+}
+function requestAirTransition(state){
+ if(!multiplayerPlayerId){applyAirState(null,state);return Promise.resolve()}
+ if(DR.transitionPending)return Promise.resolve();
+ DR.transitionPending=true;
+ return socketAck('player:air-state',{airState:state}).then(()=>applyAirState(multiplayerPlayerId,state)).finally(()=>{DR.transitionPending=false});
+}
+function act(){if(S.paused)return;if(pl.air==='plane')requestAirTransition('dive').catch(e=>toast(e.message));else if(pl.air==='dive')requestAirTransition('chute').catch(e=>toast(e.message))}
 const tap=(e,f)=>{e.addEventListener('touchstart',v=>{v.preventDefault();f()},{passive:false});e.addEventListener('mousedown',v=>{v.stopPropagation();if(!touch)f()})};tap(jb_,act);tap(cr,()=>pl.crouch^=1);
 addEventListener('keydown',e=>{if(!run||e.repeat)return;if(e.code==='Space')act();if(e.code==='KeyC'&&!pl.air)pl.crouch^=1});
 let eng,wind;function loopSnd(){if(!ac)return;const g1=ac.createGain(),o=ac.createOscillator();o.type='sawtooth';o.frequency.value=68;const f=ac.createBiquadFilter();f.frequency.value=320;g1.gain.value=0;o.connect(f);f.connect(g1);g1.connect(ac.destination);o.start();eng=g1;
 const n=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate),a=n.getChannelData(0);for(let i=0;i<a.length;i++)a[i]=Math.random()*2-1;const s=ac.createBufferSource(),g2=ac.createGain(),f2=ac.createBiquadFilter();s.buffer=n;s.loop=true;f2.frequency.value=600;g2.gain.value=0;s.connect(f2);f2.connect(g2);g2.connect(ac.destination);s.start();wind=g2}
 function deploy(){
-// Cada partida utiliza un corredor de vuelo distinto sobre la isla.
+DR.serverStartedAt=null;
+if(!configureAircraft()){
 const an=R()*Math.PI*2,rad=190+R()*18,side=V(Math.cos(an),0,Math.sin(an)),cross=V(-side.z,0,side.x),offset=(R()-.5)*72;
 DR.a.set(-side.x*rad+cross.x*offset,116+R()*18,-side.z*rad+cross.z*offset);
 DR.b.set(side.x*rad-cross.x*offset,116+R()*18,side.z*rad-cross.z*offset);
-DR.on=1;DR.t=0;pl.air='plane';pl.inv=15;pl.m.visible=false;plane.visible=true;plane.position.copy(DR.a);pl.p.copy(DR.a);DR.vx=DR.vz=0;DR.turn=0;loopSnd();
+DR.duration=10;DR.t=0;DR.on=1;plane.position.copy(DR.a);plane.visible=true;
+}
+pl.air='plane';pl.inv=15;pl.m.visible=false;pl.p.copy(plane.position);DR.vx=DR.vz=0;DR.turn=0;loopSnd();
 bots.forEach((b,i)=>{b.land=b.p.clone();b.air=1;b.jt=1+R()*7;b.m.visible=false;b.ch=b.ch||mkChute([0xd23b3b,0x7a3bd2,0x1f9a6b][i%3])})}
 function botDrop(b,dt){if(b.dead){b.air=0;b.ch.visible=false;return false}if(DR.t<b.jt){return true}if(!b.m.visible){b.m.visible=true;b.p.copy(plane.position);b.p.y-=4}const dx=b.land.x-b.p.x,dz=b.land.z-b.p.z,d=Math.hypot(dx,dz),g=H(b.land.x,b.land.z),alt=b.p.y-g,open=alt<45;const st_=Math.min(d,dt*Math.max(14,d/Math.max(1,alt/(open?10:30))));if(d>.1){b.p.x+=dx/d*st_;b.p.z+=dz/d*st_;b.m.rotation.y=Math.atan2(dx,dz)}b.p.y-=dt*(open?10:30);chuteStep(b.ch,b.m,open,dt);
 if(b.p.y<=H(b.p.x,b.p.z)){b.p.y=H(b.p.x,b.p.z);b.air=0;b.ch.visible=false;b.m.rotation.set(0,b.m.rotation.y,0);if(b.m.userData.c)b.m.userData.land=.45}return true}
 function airStep(dt){const p=pl.p,s=Math.sin(pl.yaw),c=Math.cos(pl.yaw);
-if(pl.air==='plane'){p.copy(plane.position);if(DR.t>9.5)act();return}
+if(pl.air==='plane'){p.copy(plane.position);if(DR.t>DR.duration*.95)act();return}
 let ix=(k.KeyD|0)-(k.KeyA|0)+joy.x,iz=(k.KeyW|0)-(k.KeyS|0)+joy.y;const l=Math.hypot(ix,iz);if(l>1){ix/=l;iz/=l}
 const open=pl.air==='chute',sp=open?13:22;DR.vx=(DR.vx||0)+((-s*iz+c*ix)*sp-(DR.vx||0))*exq(2,dt);DR.vz=(DR.vz||0)+((-c*iz-s*ix)*sp-(DR.vz||0))*exq(2,dt);DR.turn=-ix;
 p.x+=DR.vx*dt;p.z+=DR.vz*dt;const rr=Math.hypot(p.x,p.z);if(rr>205){p.x*=205/rr;p.z*=205/rr}
 pl.vy+=((open?-8:-36)-pl.vy)*exq(open?2.2:1.2,dt);p.y+=pl.vy*dt;const g=H(p.x,p.z);
 if(!open&&p.y-Math.max(g,0)<42)act();
-if(p.y<=Math.max(g,0)){while(H(p.x,p.z)<1){p.x*=.98;p.z*=.98}push(p,.6);p.y=H(p.x,p.z);pl.air=null;pl.vy=0;pl.g=1;pl.inv=2;DR.vx=DR.vz=0;pl.pitch=-.1;if(pl.m.userData.c)pl.m.userData.land=.45;snd(300,.3,.9);burst(p,0xc9b98a,14);toast('¡Aterrizaje!')}
+if(p.y<=Math.max(g,0)&&!DR.landingPending){while(H(p.x,p.z)<1){p.x*=.98;p.z*=.98}push(p,.6);p.y=H(p.x,p.z);pl.inv=2;if(pl.m.userData.c)pl.m.userData.land=.45;snd(300,.3,.9);burst(p,0xc9b98a,14);toast('¡Aterrizaje!');if(multiplayerPlayerId){DR.landingPending=true;requestAirTransition('landed').then(()=>{DR.landingPending=false}).catch(e=>{DR.landingPending=false;toast(e.message)})}else applyAirState(null,'landed')}
 pl.m.position.copy(p);pl.m.rotation.y=pl.yaw+Math.PI;pl.m.visible=true}
 const cv_=V(0,0,0);let camd=1;
 function follow(dt){const p=pl.p,d=dir(pl.yaw,pl.pitch);
 if(pl.air){const q=pl.air==='plane',dist=q?30:pl.air==='dive'?7:12,t=q?plane.position:p;cv_.set(t.x-d.x*dist,t.y+(q?5:2.5)-d.y*dist,t.z-d.z*dist);cam.position.lerp(cv_,DR.snap?1:exq(q?6:9,dt));cam.lookAt(t.x,t.y+(pl.air==='chute'?2.4:1),t.z)}
 else{camStep();if(pl.crouch)cam.position.y-=.55;const h=V(p.x,p.y+(pl.crouch?1.1:1.6),p.z),u=block(h,cam.position);camd+=((u<1?Math.max(.12,u-.08):1)-camd)*exq(u<camd?30:5,dt);cam.position.lerpVectors(h,cam.position.clone(),camd)}}
-function step(dt){if(DR.on){DR.t+=dt;const u=DR.t/10;plane.position.lerpVectors(DR.a,DR.b,u);plane.position.y+=Math.sin(DR.t*1.7)*.5;plane.rotation.set(0,Math.atan2(DR.b.x-DR.a.x,DR.b.z-DR.a.z),Math.sin(DR.t)*.04);props.forEach(o=>o.rotation.z+=dt*38);gear.scale.y=Math.max(.01,1-DR.t/2);gear.visible=DR.t<2;lamps.forEach((o,i)=>o.visible=(DR.t*2+i*.4)%1<.6);if(u>1.5){DR.on=0;plane.visible=false}}
+function step(dt){if(DR.on){if(DR.serverStartedAt!==null)DR.t=Math.max(0,(Date.now()+serverClockOffset-DR.serverStartedAt)/1000);else DR.t+=dt;const u=DR.t/DR.duration;plane.position.lerpVectors(DR.a,DR.b,Math.min(1,u));plane.position.y+=Math.sin(DR.t*1.7)*.5;plane.rotation.set(0,Math.atan2(DR.b.x-DR.a.x,DR.b.z-DR.a.z),Math.sin(DR.t)*.04);props.forEach(o=>o.rotation.z=DR.t*38);gear.scale.y=Math.max(.01,1-DR.t/2);gear.visible=DR.t<2;lamps.forEach((o,i)=>o.visible=(DR.t*2+i*.4)%1<.6);if(u>1.5){DR.on=0;plane.visible=false}}
 if(eng){const d=cam.position.distanceTo(plane.position);eng.gain.value=DR.on&&!S.paused?.12*S.vol*Math.min(1,30/d):0;wind.gain.value=S.paused?0:pl.air&&pl.air!=='plane'?Math.min(.5,Math.abs(pl.vy)/70)*S.vol:0;if(pl.air==='chute'&&Math.sin(DR.t*5)>.995)snd(500,.15,.25)}
 chuteStep(DR.chute,pl.m,pl.air==='chute',dt);if(pl.air)airStep(dt);
 if(pl.swapT>0)pl.swapT-=dt;if(pl.shot>0)pl.shot-=dt;
@@ -709,7 +766,9 @@ if(matchStarted&&run&&pl.alive&&serverSpawned&&!S.paused&&n-lastNetworkSync>=50&
 for(const [id,entry] of humanPlayers){
  if(id===multiplayerPlayerId||entry.snapshot.eliminated||!entry.m.visible)continue;
  entry.m.position.lerp(entry.target,1-Math.exp(-18*dt));
- anim(entry.m,dt,{air:null,vy:0,turn:0,crouch:!!entry.snapshot.movement.crouch,aim:firing,pitch:entry.snapshot.rotation.x||0,reload:false,swap:0,kick:0,step:false});
+ const air=entry.snapshot.airState==='dive'?'dive':entry.snapshot.airState==='chute'?'chute':null;
+ anim(entry.m,dt,{air,vy:0,turn:0,crouch:!!entry.snapshot.movement.crouch,aim:firing,pitch:entry.snapshot.rotation.x||0,reload:false,swap:0,kick:0,step:false});
+ if(entry.chute)chuteStep(entry.chute,entry.m,entry.snapshot.airState==='chute',dt);
 }
 tr.forEach(m=>{if(m.visible&&(m.userData.l-=dt)<=0)m.visible=false});
 pa.forEach(m=>{if(!m.visible)return;const u=m.userData;if((u.l-=dt)<=0){m.visible=false;return}u.v.y-=15*dt;m.position.addScaledVector(u.v,dt)});

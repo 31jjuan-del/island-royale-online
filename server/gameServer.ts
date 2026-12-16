@@ -8,10 +8,16 @@ import type {
   PlayerSnapshot,
   RoomSnapshot,
   RoomStatus,
+  AirState,
   Rotation3,
   Vector3,
   WeaponRule
 } from "../shared/types.js";
+import {
+  createAircraftRoute,
+  createStormSnapshot,
+  terrainHeight
+} from "../shared/worldSync.js";
 
 type Player = PlayerSnapshot & {
   socketId: string;
@@ -33,6 +39,10 @@ type Room = {
   hostPlayerId: string;
   players: Map<string, Player>;
   createdAt: string;
+  worldSeed: number;
+  aircraftRoute: ReturnType<typeof createAircraftRoute>;
+  startedAt: number | null;
+  lastWorldTickAt?: number;
   startTimer?: NodeJS.Timeout;
 };
 
@@ -48,6 +58,10 @@ export type GameServerOptions = {
   maxTurnRate?: number;
   startingCountdownMs?: number;
   minPlayersToStart?: number;
+  worldTickMs?: number;
+  stormStartDelayMs?: number;
+  initialStormRadius?: number;
+  aircraftDurationMs?: number;
   now?: () => number;
 };
 
@@ -102,11 +116,16 @@ function safeEqual(left: string, right: string): boolean {
 }
 
 function publicPlayer(player: Player): PlayerSnapshot {
-  const { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, lastSequence } = player;
-  return { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, lastSequence };
+  const { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, airState, lastSequence } = player;
+  return { id, name, connected, position, rotation, movement, health, shield, eliminated, spawned, airState, lastSequence };
 }
 
-function snapshot(room: Room): RoomSnapshot {
+function snapshot(
+  room: Room,
+  serverNow: number,
+  stormStartDelayMs: number,
+  initialStormRadius: number
+): RoomSnapshot {
   return {
     id: room.id,
     name: room.name,
@@ -115,7 +134,18 @@ function snapshot(room: Room): RoomSnapshot {
     hostPlayerId: room.hostPlayerId,
     maxPlayers: room.maxPlayers,
     players: [...room.players.values()].map(publicPlayer),
-    createdAt: room.createdAt
+    createdAt: room.createdAt,
+    worldSeed: room.worldSeed,
+    aircraftRoute: room.aircraftRoute,
+    startedAt: room.startedAt,
+    serverNow,
+    storm: createStormSnapshot(
+      room.startedAt,
+      serverNow,
+      room.aircraftRoute.durationMs,
+      stormStartDelayMs,
+      initialStormRadius
+    )
   };
 }
 
@@ -129,6 +159,10 @@ export function createGameServer(options: GameServerOptions = {}) {
   const maxTurnRate = options.maxTurnRate ?? 40;
   const startingCountdownMs = options.startingCountdownMs ?? 2_000;
   const minPlayersToStart = options.minPlayersToStart ?? 2;
+  const worldTickMs = options.worldTickMs ?? 250;
+  const stormStartDelayMs = options.stormStartDelayMs ?? 20_000;
+  const initialStormRadius = options.initialStormRadius ?? 235;
+  const aircraftDurationMs = options.aircraftDurationMs ?? 10_000;
   const now = options.now ?? Date.now;
   const weaponRules = options.weaponRules ?? {};
   const app = express();
@@ -139,6 +173,10 @@ export function createGameServer(options: GameServerOptions = {}) {
   });
   const rooms = new Map<string, Room>();
   const disconnectTimers = new Map<string, NodeJS.Timeout>();
+  const worldTimer: NodeJS.Timeout | undefined = worldTickMs > 0
+    ? setInterval(tickWorld, worldTickMs)
+    : undefined;
+  worldTimer?.unref();
   const appOrigin = options.allowedOrigin ?? "*";
   const projectRoot = process.cwd();
 
@@ -171,6 +209,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       requestedMax < 2 || requestedMax > maxPlayers) {
       throw new Error(`maxPlayers must be an integer between 2 and ${maxPlayers}`);
     }
+    const worldSeed = randomBytes(4).readUInt32BE(0) || 1;
     const room: Room = {
       id: randomUUID(),
       name: roomName,
@@ -180,7 +219,10 @@ export function createGameServer(options: GameServerOptions = {}) {
       maxPlayers: requestedMax,
       hostPlayerId: "",
       players: new Map(),
-      createdAt: new Date(now()).toISOString()
+      createdAt: new Date(now()).toISOString(),
+      worldSeed,
+      aircraftRoute: createAircraftRoute(worldSeed, aircraftDurationMs),
+      startedAt: null
     };
     rooms.set(room.id, room);
     return room;
@@ -188,7 +230,7 @@ export function createGameServer(options: GameServerOptions = {}) {
 
   function publicRoom(room: Room) {
     return {
-      ...snapshot(room),
+      ...snapshot(room, now(), stormStartDelayMs, initialStormRadius),
       playerCount: [...room.players.values()].filter((player) => player.connected).length
     };
   }
@@ -246,6 +288,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       shield: initialShield,
       eliminated: false,
       spawned: false,
+      airState: null,
       lastSequence: -1,
       recentActions: new Set(),
       lastShotAt: new Map()
@@ -305,7 +348,57 @@ export function createGameServer(options: GameServerOptions = {}) {
   }
 
   function emitRoomState(room: Room): void {
-    io.to(`room:${room.id}`).emit("room:state", snapshot(room));
+    io.to(`room:${room.id}`).emit("room:state", snapshot(room, now(), stormStartDelayMs, initialStormRadius));
+  }
+
+  function applyDamage(room: Room, target: Player, amount: number, source: string): void {
+    if (target.eliminated || amount <= 0) return;
+    const shieldDamage = Math.min(target.shield, amount);
+    target.shield -= shieldDamage;
+    target.health = Math.max(0, target.health - (amount - shieldDamage));
+    io.to(`room:${room.id}`).emit("player:health", {
+      playerId: target.id,
+      health: target.health,
+      shield: target.shield,
+      source,
+      eliminated: target.health === 0
+    });
+    if (target.health !== 0) return;
+    target.eliminated = true;
+    io.to(`room:${room.id}`).emit("player:eliminated", {
+      playerId: target.id,
+      eliminatedBy: null,
+      source
+    });
+    const alive = [...room.players.values()].filter((player) => !player.eliminated);
+    if (alive.length <= 1) finishRoom(room, "last_player_standing", alive[0]?.id);
+    emitRoomState(room);
+  }
+
+  function tickWorld(): void {
+    for (const room of rooms.values()) {
+      if (room.status !== "in_progress" || room.startedAt === null) continue;
+      const currentTime = now();
+      const previousTime = room.lastWorldTickAt ?? currentTime;
+      const elapsedSeconds = Math.max(0, Math.min(1, (currentTime - previousTime) / 1000));
+      room.lastWorldTickAt = currentTime;
+      const state = createStormSnapshot(
+        room.startedAt,
+        currentTime,
+        room.aircraftRoute.durationMs,
+        stormStartDelayMs,
+        initialStormRadius
+      );
+      io.to(`room:${room.id}`).emit("storm:state", state);
+      if (elapsedSeconds === 0 || state.elapsedMs === 0) continue;
+      for (const player of room.players.values()) {
+        if (room.status !== "in_progress") break;
+        if (!player.connected || !player.spawned || player.eliminated) continue;
+        if (Math.hypot(player.position.x - state.center.x, player.position.z - state.center.z) > state.radius) {
+          applyDamage(room, player, 3 * elapsedSeconds, "storm");
+        }
+      }
+    }
   }
 
   app.get("/api/health", (_request, response) => {
@@ -378,8 +471,8 @@ export function createGameServer(options: GameServerOptions = {}) {
         }
       },
       "x-socket-events": {
-        client: ["room:create", "room:find", "room:join", "room:start", "room:finish", "player:move", "player:action", "combat:fire"],
-        server: ["room:created", "room:joined", "room:state", "player:joined", "player:updated", "player:action", "combat:hit", "player:eliminated", "game:started", "game:finished", "server:error"]
+        client: ["room:create", "room:find", "room:join", "room:start", "room:finish", "player:spawn", "player:move", "player:air-state", "player:action", "combat:fire"],
+        server: ["room:created", "room:joined", "room:state", "player:joined", "player:updated", "player:air-state", "player:health", "storm:state", "player:action", "combat:hit", "player:eliminated", "game:started", "game:finished", "server:error"]
       }
     });
   });
@@ -398,7 +491,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       const room = makeRoom(raw);
       const player = addPlayer(room, socket, validName(raw.playerName, "Host"));
       const response = {
-        room: snapshot(room),
+        room: snapshot(room, now(), stormStartDelayMs, initialStormRadius),
         playerId: player.id,
         reconnectToken: player.reconnectToken,
         inviteCode: room.inviteCode
@@ -418,7 +511,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       if (!isRecord(raw)) throw new Error("Request body must be an object");
       const joined = joinRoom(socket, raw as JoinInput);
       const response = {
-        room: snapshot(joined.room),
+        room: snapshot(joined.room, now(), stormStartDelayMs, initialStormRadius),
         playerId: joined.player.id,
         reconnectToken: joined.player.reconnectToken,
         reconnected: joined.reconnected
@@ -445,11 +538,39 @@ export function createGameServer(options: GameServerOptions = {}) {
       joined.player.rotation = { ...raw.rotation };
       joined.player.movement = {};
       joined.player.spawned = true;
+      joined.player.airState = "plane";
       joined.player.lastSequence = -1;
       joined.player.lastMovementAt = now();
       io.to(`room:${joined.room.id}`).emit("player:spawned", publicPlayer(joined.player));
       emitRoomState(joined.room);
       return { spawned: true, player: publicPlayer(joined.player) };
+    });
+
+    register(socket, "player:air-state", (raw) => {
+      const joined = findPlayer(socket.id);
+      if (!joined) throw new Error("Join a room before changing air state");
+      if (joined.room.status !== "in_progress" || joined.player.eliminated || !joined.player.spawned) {
+        throw new Error("Player cannot change air state in the current room state");
+      }
+      if (!isRecord(raw) || !["dive", "chute", "landed"].includes(String(raw.airState))) {
+        throw new Error("Air state must be dive, chute, or landed");
+      }
+      const nextState = raw.airState as AirState;
+      const allowedTransition = (joined.player.airState === "plane" && nextState === "dive") ||
+        (joined.player.airState === "dive" && (nextState === "chute" || nextState === "landed")) ||
+        (joined.player.airState === "chute" && nextState === "landed");
+      if (joined.player.airState === nextState) return { airState: nextState, duplicate: true };
+      if (!allowedTransition) throw new Error("Air-state transition is not allowed");
+      if (nextState === "landed") {
+        const ground = Math.max(0, terrainHeight(joined.player.position.x, joined.player.position.z));
+        if (Math.abs(joined.player.position.y - ground) > 6) {
+          throw new Error("Landing is only accepted at the shared terrain surface");
+        }
+      }
+      joined.player.airState = nextState;
+      const event = { playerId: joined.player.id, airState: nextState, serverNow: now() };
+      io.to(`room:${joined.room.id}`).emit("player:air-state", event);
+      return { airState: nextState };
     });
 
     register(socket, "room:start", (raw) => {
@@ -460,7 +581,9 @@ export function createGameServer(options: GameServerOptions = {}) {
       const activePlayers = [...joined.room.players.values()].filter((player) => player.connected && !player.eliminated).length;
       if (activePlayers < minPlayersToStart) throw new Error(`At least ${minPlayersToStart} connected players are required`);
       joined.room.status = "starting";
-      io.to(`room:${joined.room.id}`).emit("room:state", snapshot(joined.room));
+      io.to(`room:${joined.room.id}`).emit("room:state", snapshot(
+        joined.room, now(), stormStartDelayMs, initialStormRadius
+      ));
       io.to(`room:${joined.room.id}`).emit("game:starting", {
         roomId: joined.room.id,
         startsAt: now() + startingCountdownMs
@@ -476,8 +599,12 @@ export function createGameServer(options: GameServerOptions = {}) {
           return;
         }
         joined.room.status = "in_progress";
+        joined.room.startedAt = now();
+        joined.room.lastWorldTickAt = joined.room.startedAt;
         joined.room.startTimer = undefined;
-        io.to(`room:${joined.room.id}`).emit("game:started", snapshot(joined.room));
+        io.to(`room:${joined.room.id}`).emit("game:started", snapshot(
+          joined.room, now(), stormStartDelayMs, initialStormRadius
+        ));
         emitRoomState(joined.room);
       }, startingCountdownMs);
       joined.room.startTimer.unref();
@@ -502,13 +629,13 @@ export function createGameServer(options: GameServerOptions = {}) {
         !Number.isSafeInteger(raw.sequence) || (raw.sequence as number) < 0) {
         throw new Error("Movement requires finite position/rotation values and a non-negative integer sequence");
       }
-      if (typeof raw.sequence === "number" && raw.sequence <= joined.player.lastSequence) {
-        return { ignored: true, reason: "stale_sequence" };
-      }
       if (joined.room.status !== "starting" && joined.room.status !== "in_progress") {
         throw new Error("Movement is only accepted while the game is starting or in progress");
       }
       if (joined.player.eliminated) throw new Error("Eliminated players cannot move");
+      if (typeof raw.sequence === "number" && raw.sequence <= joined.player.lastSequence) {
+        return { ignored: true, reason: "stale_sequence" };
+      }
       if (!joined.player.spawned) throw new Error("Player must complete the server-authorized spawn first");
       const elapsedSeconds = joined.player.lastMovementAt === undefined
         ? 1
@@ -575,6 +702,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       if (!joined) throw new Error("Join a room before firing");
       if (joined.room.status !== "in_progress") throw new Error("Combat is only accepted during a game");
       if (joined.player.eliminated || !joined.player.spawned) throw new Error("Eliminated or unspawned players cannot fire");
+      if (joined.player.airState !== "landed") throw new Error("Players can only fire after server-authorized landing");
       if (!isRecord(raw) || typeof raw.actionId !== "string" || raw.actionId.length < 1 ||
         raw.actionId.length > 128 || typeof raw.weaponId !== "string" ||
         typeof raw.targetPlayerId !== "string") {
@@ -624,11 +752,9 @@ export function createGameServer(options: GameServerOptions = {}) {
 
       trackAction(joined.player, raw.actionId);
       joined.player.lastShotAt.set(raw.weaponId, now());
-      let damage = rule.damage;
-      const shieldDamage = Math.min(target.shield, damage);
+      const shieldDamage = Math.min(target.shield, rule.damage);
       target.shield -= shieldDamage;
-      damage -= shieldDamage;
-      target.health = Math.max(0, target.health - damage);
+      target.health = Math.max(0, target.health - (rule.damage - shieldDamage));
       const result = {
         actionId: raw.actionId,
         attackerId: joined.player.id,
@@ -698,6 +824,7 @@ export function createGameServer(options: GameServerOptions = {}) {
   }
 
   return { app, httpServer, io, rooms, close: async () => {
+    if (worldTimer) clearInterval(worldTimer);
     for (const timer of disconnectTimers.values()) clearTimeout(timer);
     for (const room of rooms.values()) if (room.startTimer) clearTimeout(room.startTimer);
     await new Promise<void>((resolve, reject) => {
