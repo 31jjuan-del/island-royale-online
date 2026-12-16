@@ -1,9 +1,10 @@
 # Island Royale Online
 
-Multiplayer backend and a browser-side Socket.IO adapter for connecting an
-existing Island Royale / Three.js client. The repository originally contained
-only its README and license; the original game's source, assets, weapon catalog,
-and rules are not present here.
+Servidor Express/Socket.IO y cliente Three.js integrado de Island Royale
+Online. El cliente original, `Island_Royale_Animaciones_Pro.html`, se sirve junto
+a `three.min.js` y mantiene mapa, bots, loot, tormenta, avión, paracaídas,
+animaciones y controles táctiles. Los jugadores humanos se sincronizan con
+autoridad del servidor.
 
 ## Requirements and local setup
 
@@ -66,12 +67,14 @@ Lifecycle and combat events include `room:state`, `game:started`,
 not applied twice. Socket.IO player IDs and reconnect tokens are server-issued;
 the token is a bearer secret and must not be shared.
 
-## Connecting the existing Three.js game
+## Browser multiplayer integration
 
-`client/islandRoyaleMultiplayer.js` is an ES module that imports
-`socket.io-client` (use a bundler such as Vite, or expose the package through
-your existing client build). It deliberately does not own the render loop,
-scene, assets, input, inventory, bots, animations, aircraft, or parachute:
+The main HTML loads `three.min.js` and `/socket.io/socket.io.js` from this
+server. Pressing JUGAR joins a public room or creates one, starts the match,
+and synchronizes human player transforms at 20 Hz. Remote players use the
+original character factory and animation system.
+
+`client/islandRoyaleMultiplayer.js` remains available as a standalone adapter:
 
 ```js
 import { IslandRoyaleMultiplayer } from "./islandRoyaleMultiplayer.js";
@@ -134,13 +137,10 @@ with `npm start`, and uses `/api/health` for health checks.
 
 ## Current limits
 
-- Original game source and assets were not in the repository, so no map, model,
-  weapon, bot, inventory, UI, touch-control, animation, aircraft, or parachute
-  integration can be implemented or verified here. The adapter exposes hooks
-  without replacing these systems.
-- Room persistence and cross-instance matchmaking are not implemented.
-- Weapon rules and game-specific movement settings must be supplied from the
-  original game; server-side line-of-sight/physics validation needs its map and
-  collision model.
-- The public HTTP join endpoint is a joinability check; player authentication
-  and admission are performed over Socket.IO.
+- Room state is in-memory and is lost on server restart; cross-instance
+  matchmaking requires a shared store before horizontal scaling.
+- Bots and loot remain client-side game simulation. Human combat and room
+  state are server-authoritative.
+- Server fire validation includes room membership, range, cooldown, aim cone,
+  and target/attacker state, while map-level line-of-sight remains a renderer
+  responsibility until the server receives the collision model.

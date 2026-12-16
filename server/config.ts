@@ -55,5 +55,10 @@ export const config = {
   playerStartHealth: readFiniteNumber("PLAYER_START_HEALTH", 100, 1),
   playerStartShield: readFiniteNumber("PLAYER_START_SHIELD", 0, 0),
   clientOrigin: process.env.CLIENT_ORIGIN ?? "*",
-  weaponRules: readWeaponRules()
+  weaponRules: Object.keys(readWeaponRules()).length
+    ? readWeaponRules()
+    : {
+        RIFLE: { damage: 25, range: 90, cooldownMs: 110 },
+        PISTOLA: { damage: 34, range: 48, cooldownMs: 280 }
+      }
 };

@@ -61,6 +61,10 @@ test("HTTP health, OpenAPI, public room creation and private room hiding", async
   assert.equal(health.status, 200);
   assert.equal((await health.json()).status, "ok");
 
+  const game = await fetch(`${url}/Island_Royale_Animaciones_Pro.html`);
+  assert.equal(game.status, 200);
+  assert.match(await game.text(), /Island Royale/);
+
   const docs = await fetch(`${url}/api/openapi.json`);
   assert.equal(docs.status, 200);
   assert.equal((await docs.json()).openapi, "3.1.0");

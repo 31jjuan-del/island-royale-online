@@ -16,6 +16,7 @@ type Player = PlayerSnapshot & {
   socketId: string;
   reconnectToken: string;
   disconnectedAt?: number;
+  lastMovementAt?: number;
   recentActions: Set<string>;
   lastShotAt: Map<string, number>;
 };
@@ -133,6 +134,10 @@ export function createGameServer(options: GameServerOptions = {}) {
   app.disable("x-powered-by");
   app.use(cors({ origin: appOrigin === "*" ? true : appOrigin }));
   app.use(express.json({ limit: "32kb" }));
+  app.use(express.static(process.cwd(), {
+    index: "Island_Royale_Animaciones_Pro.html",
+    extensions: ["html"]
+  }));
 
   function makeInviteCode(): string {
     let code = "";
@@ -252,7 +257,6 @@ export function createGameServer(options: GameServerOptions = {}) {
     } else if (typeof input.inviteCode === "string" && !safeEqual(room.inviteCode, input.inviteCode)) {
       throw new Error("Invalid invite code");
     }
-    if (room.status !== "lobby") throw new Error("Game has already started");
     const playerName = validName(input.playerName, "Player");
     const reconnecting = typeof input.reconnectToken === "string"
       ? [...room.players.values()].find((player) =>
@@ -272,6 +276,7 @@ export function createGameServer(options: GameServerOptions = {}) {
       return { room, player: reconnecting, reconnected: true };
     }
 
+    if (room.status !== "lobby") throw new Error("Game has already started");
     if (room.players.size >= room.maxPlayers) throw new Error("Room is full");
     const player = addPlayer(room, socket, playerName);
     io.to(`room:${room.id}`).emit("player:joined", publicPlayer(player));
@@ -508,6 +513,22 @@ export function createGameServer(options: GameServerOptions = {}) {
         target.position.z - joined.player.position.z
       );
       if (distance > rule.range) throw new Error("Target is outside weapon range");
+      if (raw.origin !== undefined || raw.direction !== undefined) {
+        if (!validVector(raw.origin, maxCoordinate) || !validVector(raw.direction, 1)) {
+          throw new Error("Fire action origin/direction is invalid");
+        }
+        const dx = target.position.x - raw.origin.x;
+        const dy = target.position.y - raw.origin.y;
+        const dz = target.position.z - raw.origin.z;
+        const targetDistance = Math.hypot(dx, dy, dz);
+        if (targetDistance > rule.range) throw new Error("Target is outside weapon range");
+        const directionLength = Math.hypot(raw.direction.x, raw.direction.y, raw.direction.z);
+        if (directionLength < 0.999 || directionLength > 1.001) {
+          throw new Error("Fire direction must be normalized");
+        }
+        const dot = (dx * raw.direction.x + dy * raw.direction.y + dz * raw.direction.z) / targetDistance;
+        if (dot < 0.985) throw new Error("Target is outside the aim cone");
+      }
 
       trackAction(joined.player, raw.actionId);
       joined.player.lastShotAt.set(raw.weaponId, now());
