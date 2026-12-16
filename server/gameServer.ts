@@ -422,19 +422,15 @@ export function createGameServer(options: GameServerOptions = {}) {
     } else {
       throw new Error("roomId or inviteCode is required");
     }
-    if (room.isPrivate) {
-      if (typeof input.inviteCode !== "string" || !safeEqual(room.inviteCode, input.inviteCode)) {
-        throw new Error("An invite code is required to join a private room");
-      }
-    } else if (typeof input.inviteCode === "string" && !safeEqual(room.inviteCode, input.inviteCode)) {
-      throw new Error("Invalid invite code");
-    }
     const playerName = validName(input.playerName, "Player");
     const reconnecting = typeof input.reconnectToken === "string"
       ? [...room.players.values()].find((player) =>
         safeEqual(player.reconnectToken, input.reconnectToken as string))
       : undefined;
 
+    // A valid reconnect token is a stronger credential than the invite code:
+    // a player returning within the grace window may rejoin a private room
+    // without re-supplying the invite code.
     if (reconnecting) {
       const timer = disconnectTimers.get(reconnecting.id);
       if (timer) clearTimeout(timer);
@@ -453,6 +449,13 @@ export function createGameServer(options: GameServerOptions = {}) {
       return { room, player: reconnecting, reconnected: true };
     }
 
+    if (room.isPrivate) {
+      if (typeof input.inviteCode !== "string" || !safeEqual(room.inviteCode, input.inviteCode)) {
+        throw new Error("An invite code is required to join a private room");
+      }
+    } else if (typeof input.inviteCode === "string" && !safeEqual(room.inviteCode, input.inviteCode)) {
+      throw new Error("Invalid invite code");
+    }
     if (findPlayer(socket.id)) throw new Error("This socket already belongs to a room");
     if (room.status === "finished") throw new Error("Game has finished");
     if (room.players.size >= room.maxPlayers) throw new Error("Room is full");

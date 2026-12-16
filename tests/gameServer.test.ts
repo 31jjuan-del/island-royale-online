@@ -685,6 +685,25 @@ test("disconnected players can reclaim their slot using their reconnect token", 
   assert.equal(rejoined.reconnected, true);
 });
 
+test("a disconnected player can reclaim their slot in a private room without resupplying the invite code", async () => {
+  const { url } = await setup();
+  const host = await client(url);
+  const created = await emitAck<{ room: { id: string }; playerId: string; reconnectToken: string; inviteCode: string }>(
+    host, "room:create", { name: "Private reconnect", isPrivate: true, playerName: "Host" }
+  );
+  assert.equal(typeof created.inviteCode, "string");
+  host.disconnect();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const replacement = await client(url);
+  const rejoined = await emitAck<{ playerId: string; reconnected: boolean }>(
+    replacement,
+    "room:join",
+    { roomId: created.room.id, playerName: "Host", reconnectToken: created.reconnectToken }
+  );
+  assert.equal(rejoined.playerId, created.playerId);
+  assert.equal(rejoined.reconnected, true);
+});
+
 test("aircraft spawn establishes the server baseline before movement is checked", async () => {
   const { url } = await setup();
   const host = await client(url);
